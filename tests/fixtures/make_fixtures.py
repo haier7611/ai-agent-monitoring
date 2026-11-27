@@ -1,0 +1,410 @@
+"""Deterministic generator of a synthetic `~/.claude`-shaped folder.
+
+All content is invented. Only key names and nesting mirror the real Claude Code
+files (see FORMATS.md for the shapes and the Claude Code version mirrored).
+The same `now` gives the same bytes and the same mtimes every time.
+
+Usage:
+    python3 tests/fixtures/make_fixtures.py OUTDIR [--now EPOCH_SECONDS]
+
+or from tests:
+    from fixtures.make_fixtures import build
+    info = build(tmpdir)          # returns a dict describing what was written
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import sys
+import time
+
+CLAUDE_CODE_VERSION = "2.1.312"
+DEFAULT_NOW = 1793491200  # 2026-11-01T00:00:00Z
+SEED = 20261127
+
+KEY_CANARY = b"CANARY-KEY-DO-NOT-READ-7f3a"
+SOCK_CANARY = b"CANARY-SOCK-DO-NOT-READ-91c2"
+
+MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1")
+SMALL_PID, LARGE_PID, DEAD_PID = 41001, 41002, 41003
+
+
+class _Ids:
+    """Deterministic ids from a seeded generator (getrandbits only, stable across versions)."""
+
+    def __init__(self, seed: int):
+        self._rng = random.Random(seed)
+
+    def hex(self, n: int) -> str:
+        return "%0*x" % (n, self._rng.getrandbits(4 * n))
+
+    def uuid(self) -> str:
+        h = self.hex(32)
+        return "%s-%s-4%s-a%s-%s" % (h[:8], h[8:12], h[13:16], h[17:20], h[20:])
+
+    def agent(self) -> str:
+        return "a" + self.hex(16)
+
+    def tool_use(self) -> str:
+        return "toolu_01" + self.hex(22)
+
+    def run(self) -> str:
+        return "wf_%s-%s" % (self.hex(8), self.hex(3))
+
+    def below(self, n: int) -> int:
+        return self._rng.getrandbits(32) % n
+
+
+def _iso(t: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + ".%03dZ" % int(round((t % 1) * 1000))
+
+
+def _line(obj) -> str:
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n"
+
+
+class _Writer:
+    def __init__(self, root: str):
+        self.root = root
+        self.mtimes = []  # (path, mtime), applied last so directory writes do not disturb them
+
+    def write(self, rel: str, data, mtime: float) -> str:
+        path = os.path.join(self.root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        with open(path, "wb") as fh:
+            fh.write(data)
+        self.mtimes.append((path, mtime))
+        return path
+
+    def finish(self):
+        for path, mtime in self.mtimes:
+            os.utime(path, (mtime, mtime))
+
+
+def _usage(ids: _Ids) -> dict:
+    return {
+        "input_tokens": 3 + ids.below(40),
+        "cache_creation_input_tokens": 200 + ids.below(4000),
+        "cache_read_input_tokens": 1000 + ids.below(90000),
+        "output_tokens": 20 + ids.below(2000),
+        "output_tokens_details": {"thinking_tokens": ids.below(500)},
+        "server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0},
+        "service_tier": "standard",
+        "cache_creation": {"ephemeral_1h_input_tokens": 0, "ephemeral_5m_input_tokens": 0},
+        "inference_geo": "",
+        "iterations": [],
+        "speed": "standard",
+        "fallback_credit": None,
+    }
+
+
+def _common(session_id: str, cwd: str) -> dict:
+    out = {}
+    out.update({"userType": "external", "entrypoint": "cli", "cwd": cwd,
+                "sessionId": session_id, "version": CLAUDE_CODE_VERSION, "gitBranch": "main"})
+    return out
+
+
+def _assistant(ids, session_id, cwd, model, t, content, agent_id=None, parent=None) -> dict:
+    obj = {"parentUuid": parent, "isSidechain": bool(agent_id)}
+    if agent_id:
+        obj["agentId"] = agent_id
+    obj["message"] = {
+        "model": model, "id": "msg_01" + ids.hex(22), "type": "message", "role": "assistant",
+        "content": content, "container": None, "stop_reason": "tool_use", "stop_sequence": None,
+        "stop_details": None, "usage": _usage(ids), "input_transformations": [],
+        "diagnostics": None, "context_management": None,
+    }
+    obj.update({"requestId": "req_" + ids.hex(24), "requestedModel": model, "type": "assistant",
+                "uuid": ids.uuid(), "timestamp": _iso(t)})
+    obj.update(_common(session_id, cwd))
+    return obj
+
+
+def _user_text(ids, session_id, cwd, t, text, agent_id=None) -> dict:
+    obj = {"parentUuid": None, "isSidechain": bool(agent_id)}
+    if agent_id:
+        obj["agentId"] = agent_id
+        obj["type"] = "user"
+        obj["message"] = {"role": "user", "content": text}
+    else:
+        obj["promptId"] = ids.uuid()
+        obj["type"] = "user"
+        obj["message"] = {"role": "user", "content": [{"type": "text", "text": text}]}
+    obj.update({"uuid": ids.uuid(), "timestamp": _iso(t)})
+    obj.update(_common(session_id, cwd))
+    return obj
+
+
+def _tool_result(ids, session_id, cwd, t, tool_use_id, text, is_error=False, agent_id=None) -> dict:
+    obj = {"parentUuid": ids.uuid(), "isSidechain": bool(agent_id)}
+    if agent_id:
+        obj["agentId"] = agent_id
+    obj.update({
+        "type": "user",
+        "message": {"role": "user", "content": [
+            {"tool_use_id": tool_use_id, "type": "tool_result", "content": text, "is_error": is_error}]},
+        "uuid": ids.uuid(), "timestamp": _iso(t),
+    })
+    obj.update(_common(session_id, cwd))
+    return obj
+
+
+def _tool_use(tool_id, name, inp) -> dict:
+    return {"type": "tool_use", "id": tool_id, "name": name, "input": inp, "caller": {"type": "direct"}}
+
+
+def _agent_log(ids, session_id, cwd, agent_id, model, start, last, steps, spawn=None) -> str:
+    """Agent transcript: task, then `steps` tool calls with usage, optional nested Agent call."""
+    lines = [_user_text(ids, session_id, cwd, start, "Synthetic task for %s." % agent_id, agent_id=agent_id)]
+    span = max(last - start, 1)
+    for i in range(steps):
+        t = start + span * (i + 1) / (steps + 1)
+        tid = ids.tool_use()
+        lines.append(_assistant(ids, session_id, cwd, model, t,
+                                [_tool_use(tid, "Bash", {"command": "echo step %d" % i, "description": "Step %d" % i})],
+                                agent_id=agent_id, parent=ids.uuid()))
+        lines.append(_tool_result(ids, session_id, cwd, t + 0.5, tid, "step %d ok" % i, agent_id=agent_id))
+    if spawn:
+        lines.append(_assistant(ids, session_id, cwd, model, last - 1,
+                                [_tool_use(spawn, "Agent", {"description": "Nested helper", "model": "haiku",
+                                                            "prompt": "Synthetic nested prompt."})],
+                                agent_id=agent_id, parent=ids.uuid()))
+    lines.append(_assistant(ids, session_id, cwd, model, last,
+                            [{"type": "text", "text": "Synthetic progress note."}],
+                            agent_id=agent_id, parent=ids.uuid()))
+    return "".join(_line(x) for x in lines)
+
+
+def _meta(tool_use_id=None, description="", agent_type="general-purpose", model=None,
+          finished=None, spawn_depth=1, phase=None) -> dict:
+    """Agent meta, keys in real order. None means the key is left out (real files vary)."""
+    m = {}
+    if tool_use_id is not None:
+        m["toolUseId"] = tool_use_id
+    m["description"] = description
+    m["agentType"] = agent_type
+    m["pickedEffortModel"] = model or "claude-sonnet-5-5"
+    if model is not None:
+        m["model"] = model
+    m["requestShape"] = "sh_" + description.replace(" ", "")[:8].lower()
+    m["requestNonInteractive"] = phase is not None
+    if finished is not None:
+        m["finished"] = finished
+    m["isBuiltIn"] = agent_type != "general-purpose"
+    m["spawnDepth"] = spawn_depth
+    if phase is not None:
+        m["workflowPhase"] = phase
+    return m
+
+
+def _session_json(pid, session_id, cwd, started_ms, entrypoint, name, status) -> dict:
+    return {
+        "pid": pid, "sessionId": session_id, "cwd": cwd, "startedAt": started_ms,
+        "procStart": "Sun Nov  1 00:00:00 2026", "version": CLAUDE_CODE_VERSION,
+        "peerProtocol": 1, "peerFeatures": ["messaging"], "kind": "interactive",
+        "entrypoint": entrypoint, "pidDomain": "local", "asksForConvertedSkills": False,
+        "messagingSocketPath": "/synthetic/run/claude/messagingSock", "name": name,
+        "nameSource": "auto", "nameSince": started_ms, "updatedAt": started_ms + 60000,
+        "status": status, "statusUpdatedAt": started_ms + 60000,
+    }
+
+
+def _noise(ids, session_id, cwd, t) -> list:
+    """Line types the monitor must skip without trouble."""
+    return [
+        {"type": "queue-operation", "operation": "enqueue", "timestamp": _iso(t), "sessionId": session_id},
+        {"type": "mode", "mode": "default", "sessionId": session_id},
+        {"type": "ai-title", "aiTitle": "Synthetic title", "sessionId": session_id},
+        {"type": "last-prompt", "lastPrompt": "Synthetic prompt", "leafUuid": ids.uuid(), "sessionId": session_id},
+        {"type": "file-history-snapshot", "messageId": ids.uuid(),
+         "snapshot": {"messageId": ids.uuid(), "trackedFileBackups": {}, "timestamp": _iso(t)},
+         "isSnapshotUpdate": False},
+    ]
+
+
+def _write_session(w, ids, now, pid, slug, entrypoint, status, direct, workflows, mtime_main,
+                   truncated_tail=False, nested_parent_index=None, huge_line_bytes=0):
+    """Write one session. `direct` = list of dicts (state, model, meta_model, finished).
+    `workflows` = list of (name, phases, agents_per_phase, done_phases, running_in_last).
+    Returns a summary dict."""
+    session_id = ids.uuid()
+    cwd = "/Users/dev/projects/" + slug
+    project = "-Users-dev-projects-" + slug
+    started = now - 3 * 3600
+    base = "projects/%s/%s" % (project, session_id)
+    w.write("sessions/%d.json" % pid,
+            json.dumps(_session_json(pid, session_id, cwd, int(started * 1000), entrypoint,
+                                     "demo " + slug, status), indent=2), now - 60)
+    w.write("sessions/%d.key" % pid, KEY_CANARY, now - 60)
+
+    main = _noise(ids, session_id, cwd, started)
+    main.append(_user_text(ids, session_id, cwd, started + 1, "Synthetic opening prompt."))
+    summary = {"pid": pid, "sessionId": session_id, "project": project, "cwd": cwd,
+               "agents": {}, "workflows": {}}
+
+    t = started + 10
+    huge_left = 2 if huge_line_bytes else 0  # two multi-MB result lines in the first workflow
+    direct_ids = []
+    for i, spec in enumerate(direct):
+        agent_id, tool_id = ids.agent(), ids.tool_use()
+        direct_ids.append(agent_id)
+        model = spec["model"]
+        main.append(_assistant(ids, session_id, cwd, "claude-opus-5-5", t,
+                               [_tool_use(tool_id, "Agent", {"description": "Direct task %d" % i,
+                                                             "model": model.split("-")[1],
+                                                             "prompt": "Synthetic prompt %d." % i})]))
+        state = spec["state"]
+        if state == "working":
+            last = now - 30
+        elif state == "quiet":
+            last = now - 20 * 60
+        else:
+            last = t + 300
+        nested_tool = ids.tool_use() if nested_parent_index == i else None
+        w.write("%s/subagents/agent-%s.jsonl" % (base, agent_id),
+                _agent_log(ids, session_id, cwd, agent_id, model, t, last, 2, spawn=nested_tool), last)
+        w.write("%s/subagents/agent-%s.meta.json" % (base, agent_id),
+                json.dumps(_meta(tool_id, "Direct task %d" % i, model=spec.get("meta_model", model),
+                                 finished=spec.get("finished"))), last)
+        if state in ("done", "failed"):
+            main.append(_tool_result(ids, session_id, cwd, last + 1, tool_id,
+                                     "Synthetic result %d." % i, is_error=(state == "failed")))
+        summary["agents"][agent_id] = {"kind": "direct", "state": state, "toolUseId": tool_id}
+        if nested_tool:
+            nested_id = ids.agent()
+            n_start = last - 1
+            w.write("%s/subagents/agent-%s.jsonl" % (base, nested_id),
+                    _agent_log(ids, session_id, cwd, nested_id, "claude-haiku-5-5", n_start, now - 45, 1),
+                    now - 45)
+            w.write("%s/subagents/agent-%s.meta.json" % (base, nested_id),
+                    json.dumps(_meta(nested_tool, "Nested helper", agent_type="Explore",
+                                     model="claude-haiku-5-5", finished=False, spawn_depth=2)), now - 45)
+            summary["agents"][nested_id] = {"kind": "nested", "state": "working",
+                                            "toolUseId": nested_tool, "parent": agent_id}
+        t += 20
+
+    if direct_ids:
+        main.append(_assistant(ids, session_id, cwd, "claude-opus-5-5", t,
+                               [_tool_use(ids.tool_use(), "SendMessage",
+                                          {"to": direct_ids[0], "summary": "Synthetic follow-up",
+                                           "message": "Synthetic message body."})]))
+
+    for wf_index, (name, phases, per_phase, done_phases, running_last) in enumerate(workflows):
+        run_id = ids.run()
+        wf_dir = "%s/subagents/workflows/%s" % (base, run_id)
+        script = ["// Synthetic workflow script.", "const meta = {", "  name: '%s'," % name,
+                  "  description: 'Synthetic workflow %d'," % wf_index, "  phases: ["]
+        script += ["    { title: '%s', detail: 'Synthetic phase detail' }," % p for p in phases]
+        script += ["  ],", "};", "", "export default async function run(ctx) {",
+                   "  return ctx.done();", "}", ""]
+        w.write("%s/workflows/scripts/%s-%s.js" % (base, name, run_id), "\n".join(script), t)
+        journal = [_line({"type": "launched"})]
+        wf_agents = []
+        wf_t = t + 5
+        for p_index, (phase, count) in enumerate(zip(phases, per_phase)):
+            for k in range(count):
+                agent_id = ids.agent()
+                model = MODELS[(p_index + k) % len(MODELS)]
+                done = p_index < done_phases or (p_index == done_phases and k >= running_last)
+                started_phase = p_index <= done_phases
+                if not started_phase:
+                    journal.append(_line({"type": "launched"}))
+                    continue
+                key = "%s:%d" % (phase.lower(), k)
+                journal.append(_line({"type": "started", "key": key, "agentId": agent_id,
+                                      "label": "%s %d" % (phase, k % 7), "phase": phase}))
+                last = wf_t + 120 if done else now - 40
+                w.write("%s/agent-%s.jsonl" % (wf_dir, agent_id),
+                        _agent_log(ids, session_id, cwd, agent_id, model, wf_t, last, 1), last)
+                # Real workflow metas sometimes leave out "model" and never carry
+                # toolUseId or finished.
+                w.write("%s/agent-%s.meta.json" % (wf_dir, agent_id),
+                        json.dumps(_meta(None, "%s %d" % (phase, k % 7),
+                                         model=None if k % 3 == 2 else model, phase=phase)), last)
+                if done:
+                    facts = "Synthetic finding."
+                    if huge_left:
+                        facts = "x" * huge_line_bytes
+                        huge_left -= 1
+                    journal.append(_line({"type": "result", "key": key, "agentId": agent_id,
+                                          "result": {"facts": facts, "issues": [], "topology_errors": []},
+                                          "remoteControlDeviceReport": False, "toolsUsed": ["Read"]}))
+                wf_agents.append(agent_id)
+                summary["agents"][agent_id] = {"kind": "workflow", "state": "done" if done else "working",
+                                               "workflowId": run_id, "phase": phase}
+                wf_t += 2
+        w.write("%s/journal.jsonl" % wf_dir, "".join(journal), now - 40)
+        summary["workflows"][run_id] = {"name": name, "phases": list(phases), "agents": wf_agents}
+        t = wf_t + 10
+
+    main.append({"type": "tools-used", "tools": ["Agent", "Bash"], "sessionId": session_id})
+    text = "".join(_line(x) for x in main)
+    if truncated_tail:
+        text += _line(_assistant(ids, session_id, cwd, "claude-opus-5-5", t, []))[:57]
+    w.write("projects/%s/%s.jsonl" % (project, session_id), text, mtime_main)
+    return summary
+
+
+def build(root: str, now: float = DEFAULT_NOW, huge_line_bytes: int = 3 * 1024 * 1024) -> dict:
+    """Write the fixture tree into `root` (created if needed). Returns a description."""
+    os.makedirs(root, exist_ok=True)
+    ids = _Ids(SEED)
+    w = _Writer(root)
+    info = {"root": root, "now": now, "version": CLAUDE_CODE_VERSION,
+            "keyCanary": KEY_CANARY, "sockCanary": SOCK_CANARY, "sessions": {}}
+
+    info["sessions"]["small"] = _write_session(
+        w, ids, now, SMALL_PID, "demo-small", "claude-vscode", "busy",
+        direct=[
+            {"state": "done", "model": "claude-sonnet-5-5", "finished": True},
+            {"state": "working", "model": "claude-haiku-5-5", "meta_model": None},  # model fallback
+            {"state": "quiet", "model": "claude-opus-5-5", "finished": None},       # no "finished"
+        ],
+        workflows=[], mtime_main=now - 30)
+
+    direct = []
+    for i in range(20):
+        state = ("done", "done", "working", "quiet", "failed")[i % 5]
+        direct.append({"state": state, "model": MODELS[i % len(MODELS)],
+                       "finished": state in ("done", "failed")})
+    info["sessions"]["large"] = _write_session(
+        w, ids, now, LARGE_PID, "demo-large", "cli", "busy",
+        direct=direct,
+        workflows=[
+            ("audit-sweep", ("Scan", "Review", "Verify", "Report"), (80, 60, 40, 20), 3, 12),
+            ("docs-refresh", ("Draft", "Check", "Publish"), (30, 30, 9), 3, 0),
+            ("quick-check", ("Probe", "Confirm", "Wrap"), (6, 4, 3), 1, 2),
+        ],
+        mtime_main=now - 20, nested_parent_index=0, huge_line_bytes=huge_line_bytes)
+
+    info["sessions"]["dead"] = _write_session(
+        w, ids, now, DEAD_PID, "demo-ended", "cli", "idle",
+        direct=[{"state": "working", "model": "claude-sonnet-5-5", "finished": False}],
+        workflows=[], mtime_main=now - 3 * 3600, truncated_tail=True)
+
+    w.write("sessions/messagingSock", SOCK_CANARY, now - 60)
+    w.finish()
+    return info
+
+
+def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if not argv or argv[0] in ("-h", "--help"):
+        sys.stdout.write(__doc__)
+        return 0 if argv else 2
+    now = DEFAULT_NOW
+    if len(argv) >= 3 and argv[1] == "--now":
+        now = float(argv[2])
+    info = build(argv[0], now=now)
+    counts = {k: len(v["agents"]) for k, v in info["sessions"].items()}
+    sys.stdout.write("Fixtures written to %s (agents per session: %s)\n" % (argv[0], counts))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

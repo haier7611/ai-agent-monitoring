@@ -1,0 +1,468 @@
+"""Server: token and Host checks, methods, paths, headers, port fallback, parsing limits."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import socket
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from unittest import mock
+
+import support
+from ai_agent_monitoring import server as srv
+
+SEC_HEADERS = {
+    "content-security-policy": "default-src 'self'",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "cache-control": "no-store",
+}
+
+
+class TokenAndHostUnitTests(unittest.TestCase):
+    def test_new_token_is_128_bit_urlsafe_and_unique(self):
+        tokens = {srv.new_token() for _ in range(50)}
+        self.assertEqual(len(tokens), 50)
+        for t in tokens:
+            self.assertEqual(len(t), 22)  # 16 bytes, base64 without padding
+            self.assertTrue(all(c.isalnum() or c in "-_" for c in t))
+
+    def test_token_matches(self):
+        self.assertTrue(srv.token_matches("abc123", "abc123"))
+        for bad in ("abc124", "abc12", "abc1234", "", None, 123, b"abc123", "ABC123", "abc123é"):
+            self.assertFalse(srv.token_matches("abc123", bad), repr(bad))
+        self.assertFalse(srv.token_matches("", ""))
+
+    def test_host_allowed(self):
+        self.assertTrue(srv.host_allowed(["127.0.0.1:7311"], 7311))
+        self.assertTrue(srv.host_allowed(["localhost:7311"], 7311))
+        self.assertTrue(srv.host_allowed(["LocalHost:7311"], 7311))
+        for bad in (["evil.com:7311"], ["127.0.0.1"], ["localhost"], ["127.0.0.1:7312"],
+                    ["127.0.0.1:7311.evil.com"], ["[::1]:7311"], ["0.0.0.0:7311"], [""],
+                    ["127.0.0.1:7311", "127.0.0.1:7311"], [], None):
+            self.assertFalse(srv.host_allowed(bad, 7311), repr(bad))
+
+
+class LiveServerTests(unittest.TestCase):
+    """A real server on an ephemeral port, hit with http.client and raw sockets."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = srv.create_server(port=0, claude_dir="/nonexistent-test-dir")
+        cls.port = cls.server.port
+        cls.token = cls.server.token
+        cls.thread = threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": 0.05})
+        cls.thread.daemon = True
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(5)
+
+    def request(self, method="GET", path=None, host=None, headers=None):
+        if path is None:
+            path = "/?t=" + self.token
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+            if host is not False:
+                conn.putheader("Host", host or "127.0.0.1:%d" % self.port)
+            for k, v in (headers or {}).items():
+                conn.putheader(k, v)
+            conn.endheaders()
+            resp = conn.getresponse()
+            body = resp.read()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+        finally:
+            conn.close()
+
+    def raw(self, data: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
+            s.sendall(data)
+            s.shutdown(socket.SHUT_WR)
+            chunks = []
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return b"".join(chunks)
+
+    def assertSecurityHeaders(self, headers):
+        for name, value in SEC_HEADERS.items():
+            self.assertEqual(headers.get(name), value, name)
+        self.assertFalse([h for h in headers if h.startswith("access-control-")], "no CORS headers")
+
+    def assertJsonError(self, body, code):
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(data["error"], code)
+        self.assertIsInstance(data["message"], str)
+
+    # --- binding -------------------------------------------------------------
+
+    def test_binds_loopback_only(self):
+        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+
+    # --- valid requests ----------------------------------------------------
+
+    def test_valid_token_in_query(self):
+        status, headers, body = self.request()
+        self.assertEqual(status, 200)
+        self.assertSecurityHeaders(headers)
+        self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
+        self.assertEqual(headers["connection"], "close")
+        self.assertIn(b"<title>AI Agent Monitoring</title>", body)
+        self.assertNotIn(b"<script", body.lower())  # nothing that needs a CSP exception
+
+    def test_valid_token_in_header(self):
+        status, headers, _ = self.request(path="/", headers={"X-Token": self.token})
+        self.assertEqual(status, 200)
+        self.assertSecurityHeaders(headers)
+
+    def test_localhost_host_accepted(self):
+        status, _, _ = self.request(host="localhost:%d" % self.port)
+        self.assertEqual(status, 200)
+
+    def test_page_holds_no_external_resources(self):
+        _, _, body = self.request()
+        self.assertNotIn(b"http://", body)
+        self.assertNotIn(b"https://", body)
+
+    # --- token failures ------------------------------------------------------
+
+    def test_missing_token_403(self):
+        status, headers, body = self.request(path="/")
+        self.assertEqual(status, 403)
+        self.assertSecurityHeaders(headers)
+        self.assertJsonError(body, "forbidden")
+
+    def test_wrong_token_403(self):
+        for path, hdrs in (("/?t=wrong", {}), ("/?t=", {}), ("/?t=" + self.token[:-1], {}),
+                           ("/?t=" + self.token + "x", {}), ("/", {"X-Token": "wrong"}),
+                           ("/?T=" + self.token, {}), ("/?t=wrong", {"X-Token": self.token})):
+            status, _, body = self.request(path=path, headers=hdrs)
+            self.assertEqual(status, 403, (path, hdrs))
+            self.assertJsonError(body, "forbidden")
+
+    def test_duplicate_x_token_header_403(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.putrequest("GET", "/", skip_host=True)
+            conn.putheader("Host", "127.0.0.1:%d" % self.port)
+            conn.putheader("X-Token", self.token)
+            conn.putheader("X-Token", self.token)
+            conn.endheaders()
+            self.assertEqual(conn.getresponse().status, 403)
+        finally:
+            conn.close()
+
+    # --- Host failures -------------------------------------------------------
+
+    def test_foreign_host_403_even_with_token(self):
+        for host in ("evil.com:%d" % self.port, "evil.com", "127.0.0.1", "127.0.0.1:1",
+                     "localhost.evil.com:%d" % self.port):
+            status, headers, body = self.request(host=host)
+            self.assertEqual(status, 403, host)
+            self.assertSecurityHeaders(headers)
+            self.assertJsonError(body, "forbidden")
+
+    def test_missing_host_403(self):
+        reply = self.raw(b"GET /?t=" + self.token.encode() + b" HTTP/1.0\r\n\r\n")
+        self.assertTrue(reply.startswith(b"HTTP/1.1 403 "), reply[:40])
+
+    def test_duplicate_host_403(self):
+        h = ("Host: 127.0.0.1:%d\r\n" % self.port).encode()
+        reply = self.raw(b"GET /?t=" + self.token.encode() + b" HTTP/1.1\r\n" + h + h + b"\r\n")
+        self.assertTrue(reply.startswith(b"HTTP/1.1 403 "), reply[:40])
+
+    # --- methods and paths ------------------------------------------------
+
+    def test_post_with_token_405(self):
+        status, headers, body = self.request(method="POST")
+        self.assertEqual(status, 405)
+        self.assertEqual(headers.get("allow"), "GET")
+        self.assertSecurityHeaders(headers)
+        self.assertJsonError(body, "method_not_allowed")
+
+    def test_other_methods_405(self):
+        for method in ("PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "FOO"):
+            status, _, _ = self.request(method=method)
+            self.assertEqual(status, 405, method)
+
+    def test_head_405_without_body(self):
+        status, _, body = self.request(method="HEAD")
+        self.assertEqual(status, 405)
+        self.assertEqual(body, b"")
+
+    def test_post_without_token_403(self):
+        status, _, _ = self.request(method="POST", path="/")
+        self.assertEqual(status, 403)
+
+    def test_unknown_path_404(self):
+        for path in ("/nope", "/api/sessions", "/static/index.html", "/../etc/passwd", "//evil.com/"):
+            status, headers, body = self.request(path=path + "?t=" + self.token)
+            self.assertEqual(status, 404, path)
+            self.assertSecurityHeaders(headers)
+            self.assertJsonError(body, "not_found")
+
+    def test_unknown_path_without_token_403(self):
+        status, _, _ = self.request(path="/nope")
+        self.assertEqual(status, 403)
+
+    # --- malformed requests ------------------------------------------------
+
+    def test_malformed_request_line_400(self):
+        for data in (b"GARBAGE\r\n\r\n", b"GET /\r\n\r\n", b"GET / HTTP/2.0\r\n\r\n",
+                     b"get / HTTP/1.1\r\n\r\n", b"GET http://evil.com/ HTTP/1.1\r\n\r\n",
+                     b"GET  / HTTP/1.1\r\n\r\n"):
+            reply = self.raw(data)
+            self.assertTrue(reply.startswith(b"HTTP/1.1 400 "), (data, reply[:40]))
+            self.assertIn(b"Content-Security-Policy: default-src 'self'", reply)
+
+    def test_bad_header_lines_400(self):
+        host = ("Host: 127.0.0.1:%d\r\n" % self.port).encode()
+        for extra in (b"NoColonHere\r\n", b"Bad Name: x\r\n", b" folded: x\r\n", b": empty\r\n"):
+            reply = self.raw(b"GET / HTTP/1.1\r\n" + host + extra + b"\r\n")
+            self.assertTrue(reply.startswith(b"HTTP/1.1 400 "), (extra, reply[:40]))
+
+    def test_request_line_too_long_414(self):
+        reply = self.raw(b"GET /" + b"a" * 9000 + b" HTTP/1.1\r\n\r\n")
+        self.assertTrue(reply.startswith(b"HTTP/1.1 414 "), reply[:40])
+
+    def test_too_many_or_too_large_headers_431(self):
+        host = ("Host: 127.0.0.1:%d\r\n" % self.port).encode()
+        many = b"".join(b"X-H%d: v\r\n" % i for i in range(100))
+        reply = self.raw(b"GET / HTTP/1.1\r\n" + host + many + b"\r\n")
+        self.assertTrue(reply.startswith(b"HTTP/1.1 431 "), reply[:40])
+        reply = self.raw(b"GET / HTTP/1.1\r\n" + host + b"X-Big: " + b"v" * 9000 + b"\r\n\r\n")
+        self.assertTrue(reply.startswith(b"HTTP/1.1 431 "), reply[:40])
+
+    def test_connection_closed_before_headers_end(self):
+        reply = self.raw(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n")  # no blank line, then EOF
+        self.assertTrue(reply.startswith(b"HTTP/1.1 400 "), reply[:40])
+
+    def test_server_survives_bad_requests(self):
+        self.raw(b"\xff\xfe\r\n\r\n")
+        self.raw(b"")
+        status, _, _ = self.request()
+        self.assertEqual(status, 200)
+
+
+def _running(**kwargs):
+    server = srv.create_server(port=0, **kwargs)
+    t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+    t.daemon = True
+    t.start()
+    return server, t
+
+
+def _stop(server, t):
+    server.shutdown()
+    server.server_close()
+    t.join(5)
+
+
+def _wait_for(cond, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return cond()
+
+
+def _closed_by_peer(sock) -> bool:
+    try:
+        return sock.recv(100) == b""
+    except (ConnectionResetError, BrokenPipeError):
+        return True
+
+
+class DeadlineTests(unittest.TestCase):
+    def test_production_defaults(self):
+        # Fails if the deadline, write timeout or cap is removed or weakened.
+        self.assertEqual(srv.REQUEST_DEADLINE, 10.0)
+        self.assertGreater(srv.WRITE_TIMEOUT, 0)
+        self.assertEqual(srv.MAX_CONNECTIONS, 32)
+        server = srv.create_server(port=0)
+        try:
+            self.assertEqual(server.request_deadline, 10.0)
+            self.assertEqual(server.max_connections, 32)
+        finally:
+            server.server_close()
+
+    def test_handler_uses_server_deadline(self):
+        # Without an injected value the handler must still apply the 10 s deadline:
+        # a silent client is still connected after 0.5 s (not dropped early) and
+        # its recv call has a finite timeout no larger than the deadline.
+        seen = []
+        real = srv.RequestHandler._read_head
+
+        def spy(handler):
+            try:
+                return real(handler)
+            finally:
+                seen.append(handler.request.gettimeout())
+
+        server, t = _running()
+        try:
+            with mock.patch.object(srv.RequestHandler, "_read_head", spy):
+                with socket.create_connection(("127.0.0.1", server.port), timeout=5) as s:
+                    s.sendall(b"GET / HTTP/1.1\r\n")
+                    s.shutdown(socket.SHUT_WR)
+                    s.recv(100)
+            self.assertTrue(_wait_for(lambda: seen))
+            self.assertIsNotNone(seen[0])
+            self.assertTrue(0 < seen[0] <= 10.0, seen[0])
+        finally:
+            _stop(server, t)
+
+    def test_idle_connection_closed_at_deadline(self):
+        server, t = _running(request_deadline=0.3)
+        try:
+            with socket.create_connection(("127.0.0.1", server.port), timeout=5) as s:
+                began = time.monotonic()
+                s.sendall(b"GET / HTTP/1.1\r\n")  # never finishes
+                self.assertTrue(_closed_by_peer(s))
+                self.assertLess(time.monotonic() - began, 2.0)
+        finally:
+            _stop(server, t)
+
+    def test_trickle_client_cut_off_at_deadline(self):
+        # One byte every 50 ms never trips a per-recv timeout, but the absolute
+        # deadline (0.5 s here, 10 s in production) still closes the connection.
+        server, t = _running(request_deadline=0.5)
+        try:
+            data = b"GET /?t=x HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: " + b"a" * 400
+            with socket.create_connection(("127.0.0.1", server.port), timeout=5) as s:
+                began = time.monotonic()
+                closed = False
+                for i in range(len(data)):
+                    try:
+                        s.sendall(data[i:i + 1])
+                    except (BrokenPipeError, ConnectionResetError):
+                        closed = True
+                        break
+                    if time.monotonic() - began > 3.0:
+                        break
+                    time.sleep(0.05)
+                elapsed = time.monotonic() - began
+                if not closed:
+                    s.settimeout(3)
+                    closed = _closed_by_peer(s)
+                self.assertTrue(closed)
+                self.assertLess(elapsed, 2.5)
+            self.assertTrue(_wait_for(lambda: server.active == 0))
+        finally:
+            _stop(server, t)
+
+
+class ConnectionCapTests(unittest.TestCase):
+    def test_flood_is_capped_and_server_recovers(self):
+        server, t = _running(max_connections=8)
+        threads_before = threading.active_count()
+        flood = []
+        try:
+            for _ in range(30):
+                flood.append(socket.create_connection(("127.0.0.1", server.port), timeout=5))
+            self.assertTrue(_wait_for(lambda: server.active + server.refused >= 30))
+            self.assertEqual(server.active, 8)
+            self.assertLessEqual(server.peak_active, 8)
+            self.assertEqual(server.refused, 22)
+            self.assertLessEqual(threading.active_count() - threads_before, 8)
+            # While full, a new connection (even a valid one) is closed at once.
+            with socket.create_connection(("127.0.0.1", server.port), timeout=5) as extra:
+                self.assertTrue(_closed_by_peer(extra))
+        finally:
+            for s in flood:
+                s.close()
+        try:
+            self.assertTrue(_wait_for(lambda: server.active == 0))
+            conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
+            conn.request("GET", "/?t=" + server.token)
+            self.assertEqual(conn.getresponse().status, 200)
+            conn.close()
+        finally:
+            _stop(server, t)
+
+    def test_default_cap_is_32(self):
+        server, t = _running()
+        flood = []
+        try:
+            for _ in range(40):
+                flood.append(socket.create_connection(("127.0.0.1", server.port), timeout=5))
+            self.assertTrue(_wait_for(lambda: server.active + server.refused >= 40))
+            self.assertEqual(server.peak_active, 32)
+            self.assertEqual(server.refused, 8)
+        finally:
+            for s in flood:
+                s.close()
+            _wait_for(lambda: server.active == 0)
+            _stop(server, t)
+
+
+class CompareDigestTests(unittest.TestCase):
+    def test_operator_compare_digest_is_used(self):
+        import _operator
+        self.assertIs(srv.compare_digest, _operator._compare_digest)
+
+    def test_falls_back_to_hmac_when_missing(self):
+        code = ("import sys, types\n"
+                "sys.modules['_operator'] = types.ModuleType('_operator')\n"
+                "import hmac\n"
+                "from ai_agent_monitoring import server\n"
+                "assert server.compare_digest is hmac.compare_digest\n"
+                "assert server.token_matches('abc', 'abc') and not server.token_matches('abc', 'abd')\n"
+                "print('fallback ok')\n")
+        r = subprocess.run([sys.executable, "-c", code], cwd=support.REPO_ROOT, env=support.child_env(),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
+        self.assertEqual(r.stdout.decode().strip(), "fallback ok", r.stderr.decode())
+
+
+class PortFallbackTests(unittest.TestCase):
+    def test_port_in_use_moves_to_next_free(self):
+        base, held = support.free_port_block(1)
+        try:
+            server = srv.create_server(port=base)
+            try:
+                self.assertNotEqual(server.port, base)
+                self.assertTrue(base < server.port < base + srv.PORT_TRIES, server.port)
+            finally:
+                server.server_close()
+        finally:
+            for s in held:
+                s.close()
+
+    def test_no_free_port_raises(self):
+        base, held = support.free_port_block(3)
+        try:
+            with self.assertRaises(srv.NoFreePortError):
+                srv.create_server(port=base, tries=3)
+        finally:
+            for s in held:
+                s.close()
+
+    def test_wildcard_listener_blocks_loopback_bind(self):
+        # Another process listening on all interfaces must not share our port.
+        wild = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            wild.bind(("0.0.0.0", 0))
+            wild.listen(1)
+            port = wild.getsockname()[1]
+            server = srv.create_server(port=port)
+            try:
+                self.assertNotEqual(server.port, port)
+            finally:
+                server.server_close()
+        finally:
+            wild.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

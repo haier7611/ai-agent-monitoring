@@ -1,0 +1,168 @@
+# Product spec - AI Agent Monitoring
+
+Last updated: 27 Nov 2026. Status: **draft for owner confirmation**. Nothing is built yet; this is the product as decided. Every behaviour change updates this file in the same change. If code and this spec differ, **this spec wins** and the code is fixed (or the spec is amended first with the owner's OK).
+
+Background, research and the design review live in [../PLAN.md](../PLAN.md). Mockup (synthetic data): https://claude.ai/artifact/5tBYoH5GtYtMWRJ8a1Luo6#artboard-Dashboard-v2
+
+## 1. Purpose and users
+
+- **What it is**: a tiny, local, read-only monitor for Claude Code sessions on one Mac. It lists the sessions running on the machine and, for the chosen session, shows a live map of every agent in it - including workflow agents, which the VS Code agent map does not show.
+- **Main goal**: lightness. The monitor must use as little RAM and CPU as possible and must never be the thing slowing the Mac down. When a feature and lightness conflict, lightness wins (ADR-003).
+- **User**: one developer on their own Mac (first user: Hai), working in VS Code or the terminal. Open source (MIT) so others can run it on their own machine.
+- **Not**: a history viewer, a usage/billing dashboard, a controller (no stop/kill), a multi-device or cloud service, a notifier.
+
+## 2. Roles and permissions
+
+| Role | Can | Cannot |
+|---|---|---|
+| Local user (holds the per-run token) | View sessions, agents, agent detail on this Mac | Change, stop or message any session; see anything from another machine |
+| Any other web page / process without the token | Nothing (HTTP 403) | Read any endpoint |
+
+There are no accounts. Access is: bound to `127.0.0.1` + correct `Host` header + random per-run token (section 7).
+
+## 3. Main flows
+
+1. **Start**: user runs `agentmon` in a terminal. It binds `127.0.0.1:<port>` (default 7311, next free port if taken), prints one line `AI Agent Monitoring: http://127.0.0.1:7311/?t=<token>` and opens nothing else. With no browser connected it does no scanning work at all.
+2. **Open**: user opens the printed URL. The page connects to the live stream (SSE) and gets a snapshot of the session list.
+3. **Pick a session**: user clicks a session card. The server starts watching that session only and streams its agent graph (snapshot, then deltas).
+4. **Watch**: agents appear as stars as they start; statuses change as they work, finish, fail or go quiet. Workflows with more than 8 agents appear as one cluster star until expanded.
+5. **Inspect**: user clicks a star or a tree row. The detail panel loads that agent's task summary, last few steps and result summary **on demand** (never cached on disk, dropped from memory when deselected).
+6. **Leave**: user closes the tab. Within 30 s of the last client disconnecting, the server stops all scanning, drops per-session state and returns to the idle footprint.
+7. **Stop**: Ctrl+C in the terminal. No files are left behind.
+
+## 4. Screens / endpoints
+
+### 4.1 Page layout (one page, dark theme, three columns)
+- Left: session list. Centre: session header + agent map. Right: agent tree (top) + detail (bottom).
+- Below 1100 px wide the columns stack (sessions, map, tree/detail). No horizontal page scroll.
+- Colour means **model only**: Opus violet, Fable pink, Sonnet teal, Haiku lime, other/unknown grey - always with a text label too. UI chrome is neutral grey on a near-black ground.
+
+### 4.2 Header
+- Product name, count of live sessions, "⚠ N need attention" chip (failed + quiet agents in the selected session; click flies to the first), and the monitor's own measured RSS ("monitor 11 MB", read from the process itself every 30 s while a client is connected - never an estimate).
+- **Presentation mode** toggle: hides task, result, message and step text everywhere (shows "hidden"), for sharing the screen with clients. Remembered per browser.
+- No usage gauge and no notifications in v1 (ADR-004, ADR-005).
+
+### 4.3 Session list (left)
+- One card per Claude Code session on this Mac: project name (last path part of cwd), entrypoint (VS Code / CLI / desktop / unknown), state (working / idle / ended), idle time, RAM, agent count, background tasks.
+- **Live** = the pid in `~/.claude/sessions/<pid>.json` exists and is a Claude process. **Ended** = transcript changed in the last 24 h but no live process; shown dimmed below live ones.
+- **Idle time** = now minus the newest mtime of the session's transcript and its subagent/workflow files.
+- **RAM** = RSS of the session process plus all its descendants, from one `ps` snapshot.
+- **Background tasks** = long-running descendants that are not MCP servers or the shell running the current tool, e.g. `ping`, `sleep` loops, dev servers (name + age). Shown as a count; the card expands to list them.
+- Sessions idle over 1 h that still hold RAM are flagged; the column header shows "Idle over 1 h: N holding X MB".
+- Sort: recent (default) or RAM. Filter: all / idle over 1 h.
+- **Other AI tools**: processes matching a configurable name list (default: `codex`, `copilot`, `gemini`, `aider`, `cursor-agent`) appear as simple cards (name, pid, RAM, CPU, age) with no agent map. No log reading for them in v1.
+- Read-only: shows the pid so the user can close a session themselves. No kill button.
+- Empty state: "No Claude Code sessions found in ~/.claude/sessions".
+
+### 4.4 Agent map (centre)
+- Each agent is a star: white core, soft halo tinted by model colour, thin horizontal and vertical rays. The main session is the largest star.
+- **Layout**: deterministic and append-only - a new agent never moves existing stars. Main session at the left; direct agents in a column next to it; each workflow as phase columns left to right (agents of one phase spread vertically and in depth). No force layout.
+- **3D, near-flat**: opens at pitch about -15 degrees with no rotation. Drag rotates, Shift+drag pans, wheel/pinch zooms. Buttons: zoom -, zoom +, Fit, Collapse all, Orbit (opt-in slow rotation, stops after 60 s without input).
+- **Clusters**: a workflow with more than 8 agents starts collapsed as one cluster star: neutral white halo, ring with one segment per phase (done solid, running pulsing, not started faint), label `wf N: name done/total` plus the worst status (`✕n` beats `!n`). Click expands it; other stars dim to 30%. At most 2 workflows open at once; a third closes the oldest unless it has failed/quiet agents.
+- **Status, without extra colour**: working = long rays + twinkle (max 20 twinkling at once); quiet = "!" + slow blink; failed = ✕ in the core, no rays; waiting = hollow dashed ring; done = small steady point, no rays; abandoned = done look with "abandoned" in the label/detail.
+- **Labels**: at most 12 on screen, in priority order failed > quiet > selected > search match > main > working > waiting > cluster > done. Done labels only when zoomed in at least 1.6x or selected. Names cut at 22 characters.
+- **Lines**: faint solid line from parent to each started agent; one dotted line per workflow phase pair (handover, from phase order); message lines (dashed, with the short summary) only between the selected star and its neighbours; to a collapsed cluster a single dashed line labelled "×n".
+- **Filters** (All / Needs attention / Working) and **search** ("/" focuses it; matches name, model or status) dim non-matching stars to 15% instead of hiding them, so the layout never jumps.
+- **Keyboard**: arrows rotate, +/- zoom, F fit, R reset, Space orbit on/off, / search, Enter select first match, Esc clear selection. All buttons are real buttons with labels.
+- **Reduced motion** (OS setting or toggle): no orbit, no twinkle, camera cuts instead of flights.
+- **Animation**: only while at least one star is working AND the tab is visible AND the map is on screen AND reduced motion is off; 10 fps; drag/orbit at 15 fps. Otherwise the map redraws only on data or camera change.
+- Empty state: "Pick a session" / "No agents in this session yet".
+
+### 4.5 Agent tree and detail (right)
+- Tree, synced with the map: pinned **Needs attention** group first, then main session, direct agents, workflows (expand to phases, then agents). Each row: status mark, name, model label, duration. Virtualised (only visible rows rendered). Clicking a row selects the star, expands its workflow if needed and flies to it.
+- Detail for the selected agent: name, type, model, status, started, duration, last activity, tokens (input, output, cache read, cache write), parent, workflow + phase, task summary (description / label), last 5 steps (tool names and short text, max 200 chars each), result summary (first 600 chars), messages sent and received (summary line only).
+- Detail text is fetched on demand from `/api/agent` and not kept after deselection.
+
+### 4.6 HTTP endpoints (all require `?t=<token>` or header `X-Token`, and `Host` = `127.0.0.1:<port>` or `localhost:<port>`)
+| Endpoint | Returns |
+|---|---|
+| `GET /` | The single page (static HTML/CSS/JS from the package, no CDN, no external fonts) |
+| `GET /api/stream?session=<id>` | SSE: `snapshot` event, then `delta` events (sessions every 5 s; graph of the watched session every 1 s when changed); `: hb` heartbeat every 25 s; honours `Last-Event-ID` by resending a snapshot |
+| `GET /api/sessions` | Session list JSON (fallback for clients without SSE; supports `ETag`/304) |
+| `GET /api/graph?session=<id>` | Agent graph JSON for one session (fallback; `ETag`/304) |
+| `GET /api/agent?session=<id>&agent=<id>` | Detail for one agent, read on demand |
+| anything else | Checks run in this order: Host, token, method, path. Wrong Host or token 403 (also for non-GET); methods other than GET 405; unknown path 404. At most 32 concurrent connections; a request must arrive in full within 10 s or the connection is closed |
+
+Errors return `{"error": "<code>", "message": "<plain words>"}`. The page shows a banner "Monitor stopped - restart agentmon" if the stream drops for over 10 s.
+
+## 5. Data
+
+### 5.1 Sources (read-only, Claude Code internals - may change between versions)
+| Path | Used for |
+|---|---|
+| `~/.claude/sessions/<pid>.json` | pid, sessionId, cwd, entrypoint, startedAt. **Never read `*.key` files or `messagingSock`** in this folder. |
+| `~/.claude/projects/<project>/<sessionId>.jsonl` | Main transcript: Agent tool_use ids, tool_results (agent returned), SendMessage calls, model, last activity |
+| `.../<sessionId>/subagents/agent-<id>.meta.json` | agentType, description, toolUseId, model, finished, workflowPhase, spawnDepth (fields may be missing) |
+| `.../<sessionId>/subagents/agent-<id>.jsonl` | Agent activity; assistant lines carry `message.usage` and `message.model` |
+| `.../<sessionId>/subagents/workflows/wf_*/journal.jsonl` | Workflow events: `launched`, `started` (agentId, label, phase, key), `result` (agentId, result) |
+| `.../<sessionId>/workflows/scripts/<name>-<runId>.js` | Workflow name and declared phase order (`meta.phases` titles only) |
+| `ps -axo pid,ppid,rss,%cpu,etime,comm` | RAM, CPU, process tree, background tasks, other AI tools |
+
+### 5.2 Model (in memory only)
+- **Session**: id, pid, cwd, project, entrypoint, startedAt, live, idleSince, rssKB, cpu, backgroundTasks[], agentCount.
+- **Agent**: id, parentId, kind (main / direct / workflow / nested), name, type, model, status, phase, workflowId, startedAt, lastActivity, endedAt, tokens{in,out,cacheRead,cacheWrite}.
+- **Workflow**: id (runId), name, phases[] (ordered), agentIds[], done/total.
+- **Edge**: from, to, kind (started / message / handover), count, summary (message summary line, max 120 chars).
+
+### 5.3 Rules
+- **Linking**: a direct agent is linked to its parent by `meta.toolUseId` = the Agent tool_use id in the parent's log. Returned = matching tool_result in the parent log. Message = SendMessage tool_use `{to, summary}` in the sender log. Handover = phase order only (not exact data flow).
+- **Status**: done = `finished` true, or a tool_result / journal `result` exists. Failed = result marked as error. Working = activity within the last 2 min and not done. Quiet = not done and no activity for over 10 min while the session is live. Waiting = launched in the journal but not yet started. Abandoned = not done and the session process is gone (journals have no end/failure event).
+- **Model fallback**: meta `model` first; else the latest `message.model` in the agent log; else "unknown".
+- **Agent key**: agentId, never label (labels repeat).
+- **Never stored**: message text, prompts, results and steps are not kept in memory beyond one `/api/agent` response, never written to disk, never logged.
+- **Retention**: nothing persisted. Restart = clean state.
+
+### 5.4 Reading rules (lightness)
+- Per-file state: inode, size, byte offset. Read only appended bytes; reset if the inode changes or the file shrinks.
+- Lines over 256 KB are skipped for graph building (journal `result` lines can be megabytes); only the event type and agentId are sniffed from the first 4 KB.
+- Usage/model are extracted by byte-slice sniffing of `"usage"` / `"model"` before any `json.loads`.
+- Discovery (sessions, `ps`, new agent/workflow files) every 5 s; the watched session's unfinished agents every 1 s by `stat` only. **Nothing runs while no client is connected.**
+- Project folder names start with "-": use `os.scandir`, never pass them as command-line arguments.
+
+## 6. Integrations
+
+- **None.** No network calls, no telemetry, no provider APIs, no Claude account login (none exists for this; using claude.ai session tokens would breach Anthropic's terms - ADR-002). Static assets ship inside the package.
+
+## 7. Non-functional
+
+- **Runtime**: Python 3.9+ standard library only (no third-party packages), so it runs on the Python macOS already has (ADR-006). macOS first; Linux should work but is not tested in v1.
+- **Resource budget** (backend RSS, measured by `scripts/measure.sh`, published in the README):
+  - idle, no client connected: <= 12 MB, ~0% CPU
+  - one client, watched session with 300 agents: <= 25 MB steady, < 2% CPU average
+  - first open of a 300-agent session: <= 45 MB peak, back under 25 MB within 30 s
+  - Limits apply on the macOS system Python (`/usr/bin/python3`, 3.9). Newer Pythons use more memory for the interpreter alone (3.14 measured 10-14 MB idle); their figures are measured and published in the README but do not fail the budget (ADR-010).
+  - The browser tab is not counted (a tab alone is 50-90 MB); the page aims for < 1% CPU when nothing is working.
+- **Scale**: 30 sessions, 500 agents in one session, 4 GB of transcripts on disk without slowing down (only the watched session is read in depth).
+- **Security**: bind `127.0.0.1` only; check `Host`; random 128-bit token per run, compared in constant time; `Content-Security-Policy: default-src 'self'`; no CORS headers; field allow-list on everything served; never read `*.key` / `messagingSock`.
+- **Accessibility**: keyboard reachable, real buttons with labels, WCAG AA contrast, model always shown as text too, reduced-motion respected.
+- **Copy**: British English, plain words, "-" not em dashes.
+- **Licence**: MIT. **Commits**: made by the owner only, no AI co-author lines (ADR-007).
+
+## 8. Acceptance checklist
+
+- [ ] `agentmon` starts on stock macOS Python 3.9 with no `pip install` of any dependency.
+- [ ] Server listens on 127.0.0.1 only; requests without the token or with another Host get 403.
+- [ ] No file under `~/.claude/sessions/` other than `<pid>.json` is ever opened (test asserts on open calls).
+- [ ] With no client connected for 30 s, no files are stat'ed and `ps` is not run (test with a spy).
+- [ ] Idle RSS <= 12 MB and 300-agent watch <= 25 MB steady, measured by `scripts/measure.sh` on a synthetic fixture.
+- [ ] Live sessions match `~/.claude/sessions` pids that exist; ended ones within 24 h shown dimmed.
+- [ ] RAM per session = process + descendants; background `sleep`/`ping` loops listed.
+- [ ] Direct agents, workflow agents and nested agents all appear, keyed by agentId, linked to the right parent.
+- [ ] Status rules in 5.3 hold for each case: working, quiet, waiting, done, failed, abandoned.
+- [ ] A 300 MB journal with multi-MB result lines is read incrementally without loading whole lines.
+- [ ] Truncated / rotated files reset their offset without crashing.
+- [ ] Missing `model` / `finished` fields fall back as in 5.3.
+- [ ] Workflows over 8 agents start collapsed; expanding never moves other stars; at most 12 labels visible.
+- [ ] Filters and search dim, never hide.
+- [ ] Presentation mode hides all task/result/message/step text.
+- [ ] Map animates only while something is working and the tab is visible; reduced motion turns off orbit and twinkle.
+- [ ] Detail text is never written to disk or logs.
+- [ ] Page loads no external resources (CSP holds, works offline).
+
+## Appendix A - open gaps
+
+- **Desktop app Code tab**: probably writes to `~/.claude` too (unverified). Cowork runs in a VM and is out of scope. Owner to confirm on first run.
+- **Failed status**: how a failed workflow agent shows in the journal is unverified; needs a real failed run as fixture source (synthetic copy only).
+- **Claude Code version drift**: formats are internal; fixtures note the Claude Code version they mirror. A format change is handled by a tolerant parser plus a visible "unrecognised format" note on the session card.
+- **Python 3.9 is end-of-life**: supported because it ships with macOS; tests run on 3.9 and the latest 3.x.
+- **Repo**: GitHub account and repo slug to be created by the owner (`ai-agent-monitoring` proposed).

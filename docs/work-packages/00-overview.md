@@ -1,0 +1,28 @@
+# Work packages - overview
+
+Every item, its dependencies and the gate it has passed. The board points at the active rows. Gate here is "Audited" then "Committed" (by the owner, ADR-001) instead of "Merged".
+
+Status values: Designed / Approved / Building / Audited / Committed / Deferred. "Approved" = owner sign-off.
+
+| WP | Title | Depends on | Designed | Approved | Built | Audited | Committed | Status |
+| --- | --- | --- | :-: | :-: | :-: | :-: | :-: | --- |
+| WP-01 | Skeleton: package, `agentmon` command, local server, token/Host check, synthetic fixtures, test runner, `scripts/measure.sh` | - | ✓ | ✓ | ✓ | ✓ AUD-01 | - | Audited - awaiting owner commit |
+| WP-02 | Session discovery: sessions/*.json, `ps` tree RAM, idle, background tasks, other-tool cards | WP-01 | ✓ | ✓ | - | - | - | Approved |
+| WP-03 | Agent graph: incremental readers, direct + workflow + nested agents, statuses, tokens, edges | WP-01 | ✓ | ✓ | - | - | - | Approved |
+| WP-04 | Live stream: SSE snapshot + deltas, client-gated polling, idle shutdown, `/api/agent` detail | WP-02, WP-03 | ✓ | ✓ | - | - | - | Approved |
+| WP-05 | Page shell: three columns, session list, tree, detail, filters, search, presentation mode | WP-04 | ✓ | ✓ | - | - | - | Approved |
+| WP-06 | Star map: Canvas2D layers, projection, layout, clusters, labels, edges, navigation, reduced motion | WP-05 | ✓ | ✓ | - | - | - | Approved |
+| WP-07 | Release: measured budget on real + synthetic data, README, CI workflow for owner's repo | WP-06 | ✓ | ✓ | - | - | - | Approved |
+
+```mermaid
+graph TD
+  WP01["WP-01 Skeleton"] --> WP02["WP-02 Sessions"]
+  WP01 --> WP03["WP-03 Agent graph"]
+  WP02 --> WP04["WP-04 Live stream"]
+  WP03 --> WP04
+  WP04 --> WP05["WP-05 Page shell"]
+  WP05 --> WP06["WP-06 Star map"]
+  WP06 --> WP07["WP-07 Release"]
+```
+
+Chains: WP-03 is the hardest and riskiest (file formats, scale); WP-02 and WP-03 can be built one after the other quickly since only one item is in the working tree at a time. Per-item WP files are written when each item is briefed.
