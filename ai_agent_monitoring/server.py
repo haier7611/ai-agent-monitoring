@@ -16,9 +16,13 @@ after accept, without starting a thread.
 Order of checks for every request, whatever the method:
 1. Request line and headers must parse within the size limits -> else 400/414/431.
 2. Host header must be exactly `127.0.0.1:<port>` or `localhost:<port>` -> else 403.
-3. Token from `?t=` or `X-Token` must match (constant time) -> else 403.
-4. Method must be GET -> else 405.
-5. Path must be known -> else 404.
+3. GET of `/` or one of the fixed static assets (STATIC_ASSETS) is served
+   without a token: they are package files with no data, and the browser loads
+   them by `<script src>` / `<link>` (and reloads `/` after the page removed the
+   token from the address bar). The file name never comes from the request.
+4. Token from `?t=` or `X-Token` must match (constant time) -> else 403.
+5. Method must be GET -> else 405.
+6. Path must be known -> else 404.
 
 `GET /api/sessions` (WP-02) runs one discovery scan per request (scans are
 serialised by a lock so parallel requests never start parallel `ps` runs) and
@@ -28,9 +32,20 @@ a matching `If-None-Match` gets 304 with no body. The scan modules, `json` and
 
 `GET /api/graph?session=<id>` (WP-03) keeps one `SessionGraph` (the last
 session asked for) and refreshes it per request, so only appended bytes are
-read; unknown or malformed ids get 404, failures 500 `graph_failed`.
+read; unknown or malformed ids get 404, failures 500 `graph_failed`. That graph
+(also used by `/api/agent` for a session no stream watches) is dropped
+GRAPH_IDLE_DROP (30 s) after the last request that used it, by a short-lived
+timer thread that ends once it has dropped it.
 
-Fail closed: nothing about the app is revealed before the token check passes.
+`GET /api/stream` (WP-04) is a server-sent event stream: a `snapshot`, then
+`delta` events and `: hb` heartbeats, served by the `live.Hub` (at most 4 at
+once, 5th gets 503). The 10 s deadline covers reading the request only; a
+closed client is noticed within POLL_EVERY (1 s) or on the first failed write,
+and its connection slot is released. `GET /api/agent` (WP-04) is the only
+endpoint that reads step and result text, on demand (detail.py).
+
+Fail closed: apart from the page and its four static files (no data in them),
+nothing about the app is revealed before the token check passes.
 Request logs (only with --verbose) hold method, path and status - never the
 query string, the token or the raw request line.
 """
@@ -66,6 +81,7 @@ MAX_HEAD_BYTES = MAX_REQUEST_LINE + MAX_HEADER_BYTES + 4
 REQUEST_DEADLINE = 10.0   # whole request line + headers, absolute (seconds)
 WRITE_TIMEOUT = 10.0      # per send, so a client that never reads cannot hold a thread
 MAX_CONNECTIONS = 32
+GRAPH_IDLE_DROP = 30.0    # s after the last /api/graph or fallback /api/agent request
 RECV_CHUNK = 4096
 
 SECURITY_HEADERS = (
@@ -86,6 +102,17 @@ REASONS = {
     414: "URI Too Long",
     431: "Request Header Fields Too Large",
     500: "Internal Server Error",
+    503: "Service Unavailable",
+}
+
+# Fixed allow-list of static files: request path -> (file in static/, type).
+# Served without a token (no data in them); nothing else under static/ is served.
+STATIC_ASSETS = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/app.css": ("app.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/store.js": ("store.js", "text/javascript; charset=utf-8"),
+    "/map.js": ("map.js", "text/javascript; charset=utf-8"),
 }
 
 _STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -138,13 +165,23 @@ class MonitorServer(socketserver.ThreadingTCPServer):
 
     def __init__(self, port: int, claude_dir: str, token: str, verbose: bool = False,
                  request_deadline: float = REQUEST_DEADLINE,
-                 max_connections: int = MAX_CONNECTIONS, other_tools=None, ps_runner=None):
+                 max_connections: int = MAX_CONNECTIONS, other_tools=None, ps_runner=None,
+                 live_timings=None):
         self.claude_dir = claude_dir
+        self.live_timings = dict(live_timings or {})   # tests shorten the stream timers
+        self._hub = None                 # live.Hub, created on the first stream / detail
+        self._hub_lock = threading.Lock()
         self.other_tools = other_tools   # None = spec 4.3 default list
         self.ps_runner = ps_runner       # None = real `ps` (tests inject a stub)
         self._scan_lock = threading.Lock()
         self._graph_lock = threading.Lock()
         self._graph = None               # the one SessionGraph kept for /api/graph
+        self._graph_used = None          # clock() of the last request that used it
+        self._graph_timer = None         # thread that drops it when idle
+        self._graph_stop = threading.Event()
+        self.graph_idle_drop = GRAPH_IDLE_DROP
+        self.clock = time.monotonic      # tests inject a fake clock
+        self.graph_timer_enabled = True  # tests drive drop_idle_graph() by hand
         self.token = token
         self.verbose = verbose
         self.request_deadline = request_deadline
@@ -153,7 +190,7 @@ class MonitorServer(socketserver.ThreadingTCPServer):
         self.peak_active = 0     # highest `active` seen (for tests and diagnostics)
         self.refused = 0         # connections closed because the cap was reached
         self._slots = threading.Lock()
-        self._index_bytes = None
+        self._static = {}               # path -> bytes, read once on first request
         super().__init__((BIND_HOST, port), RequestHandler)
 
     def process_request(self, request, client_address):
@@ -190,11 +227,114 @@ class MonitorServer(socketserver.ThreadingTCPServer):
     def port(self) -> int:
         return self.server_address[1]
 
-    def index_bytes(self) -> bytes:
-        if self._index_bytes is None:
-            with open(os.path.join(_STATIC_DIR, "index.html"), "rb") as fh:
-                self._index_bytes = fh.read()
-        return self._index_bytes
+    def static_bytes(self, path: str):
+        """Bytes of an allow-listed static file, or None if it is missing."""
+        if path not in STATIC_ASSETS:
+            return None
+        if path not in self._static:
+            name = STATIC_ASSETS[path][0]
+            try:
+                with open(os.path.join(_STATIC_DIR, name), "rb") as fh:
+                    data = fh.read(4 * 1024 * 1024)
+            except OSError:
+                return None
+            self._static[path] = data
+        return self._static[path]
+
+    # --- live stream and detail (WP-04) --------------------------------------
+
+    def hub(self):
+        """The live hub, created on first use (keeps idle RSS low before that)."""
+        with self._hub_lock:
+            if self._hub is None:
+                from ai_agent_monitoring.live import Hub
+
+                self._hub = Hub(self.claude_dir, self.live_scan, log=self.log, **self.live_timings)
+            return self._hub
+
+    def live_scan(self):
+        """One discovery scan for the stream: (sessions payload, {sid: (live, busy)},
+        own RSS in KB from the same `ps` snapshot, or None)."""
+        from ai_agent_monitoring import sessions
+        from ai_agent_monitoring.procs import run_ps
+
+        base = self.ps_runner if self.ps_runner is not None else run_ps
+        own = [None]
+        me = os.getpid()
+
+        def ps():
+            snap = base()
+            if snap:
+                row = snap.get(me)
+                own[0] = row.rss_kb if row is not None else None
+            return snap
+        kwargs = {"ps": ps}
+        if self.other_tools is not None:
+            kwargs["other_tools"] = self.other_tools
+        with self._scan_lock:
+            result = sessions.scan(self.claude_dir, **kwargs)
+        states = {}
+        for s in result.sessions:
+            if s.live:
+                states[s.id] = (True, {"busy": True, "idle": False}.get(result.statuses.get(s.id)))
+        return sessions.api_payload(result), states, own[0]
+
+    def agent_body(self, session_id, agent_id, now=None):
+        """JSON body of one agent's detail; raises LookupError("session"/"agent") if unknown.
+
+        Uses the stream's graph when the session is watched, else the one
+        `/api/graph` graph. Text is read per call and never kept.
+        """
+        import json
+
+        from ai_agent_monitoring import detail, graph
+
+        if not graph.safe_id(session_id):
+            raise LookupError("session")
+        if not graph.safe_id(agent_id):
+            raise LookupError("agent")
+        now = time.time() if now is None else now
+        ctx = None
+        guard = None
+        hub = self._hub
+        if hub is not None:
+            with hub.lock:
+                watched = hub.watched_graph(session_id)
+                if watched is not None:
+                    g, live, busy = watched
+                    guard = g.guard
+                    try:
+                        ctx = detail.context(g, agent_id, now, live, busy)
+                    except detail.UnknownAgent:
+                        raise LookupError("agent") from None
+        if ctx is None:
+            with self._graph_lock:
+                g = self._graph
+                if g is None or g.session_id != session_id:
+                    self._graph = None
+                    g = graph.SessionGraph(self.claude_dir, session_id)
+                    if not g.locate():
+                        raise LookupError("session")
+                    self._graph = g
+                g.refresh()
+                live, busy = graph.session_state(self.claude_dir, session_id, ps=self.ps_runner)
+                self._touch_graph()
+                guard = g.guard
+                try:
+                    ctx = detail.context(g, agent_id, now, live, busy)
+                except detail.UnknownAgent:
+                    raise LookupError("agent") from None
+        return json.dumps(detail.build(guard, ctx), separators=(",", ":")).encode("utf-8")
+
+    def server_close(self):
+        hub = self._hub
+        if hub is not None:
+            hub.stop()
+        self._graph_stop.set()
+        t = self._graph_timer
+        if t is not None and t is not threading.current_thread():
+            t.join(5)
+        super().server_close()
 
     def sessions_body(self) -> bytes:
         """Run one discovery scan and return the allow-listed JSON body."""
@@ -238,7 +378,46 @@ class MonitorServer(socketserver.ThreadingTCPServer):
                     ps = self.ps_runner
                 live, busy = graph.session_state(self.claude_dir, session_id, ps=ps)
             data = g.to_dict(time.time() if now is None else now, live, busy)
+            self._touch_graph()
         return json.dumps(data, separators=(",", ":")).encode("utf-8")
+
+    # --- idle drop of the kept graph -----------------------------------------
+
+    def _touch_graph(self):
+        """Note a use of the kept graph and make sure a drop timer runs. Caller holds _graph_lock."""
+        self._graph_used = self.clock()
+        if not self.graph_timer_enabled or self._graph_stop.is_set():
+            return
+        t = self._graph_timer
+        if t is None or not t.is_alive():
+            self._graph_timer = threading.Thread(target=self._graph_timer_run, name="agentmon-graph-drop")
+            self._graph_timer.daemon = True
+            self._graph_timer.start()
+
+    def drop_idle_graph(self):
+        """Drop the kept graph if unused for graph_idle_drop s. Returns seconds
+        until it is due, or None once there is nothing left to drop."""
+        with self._graph_lock:
+            if self._graph is None or self._graph_used is None:
+                self._graph = None
+                return None
+            left = self._graph_used + self.graph_idle_drop - self.clock()
+            if left <= 0:
+                self._graph = None
+                self._graph_used = None
+                return None
+            return left
+
+    def _graph_timer_run(self):
+        while not self._graph_stop.is_set():
+            left = self.drop_idle_graph()
+            if left is None:
+                with self._graph_lock:
+                    if self._graph is None:
+                        self._graph_timer = None
+                        return
+                continue    # a request brought a graph back in between
+            self._graph_stop.wait(left)
 
     def log(self, text: str) -> None:
         if self.verbose:
@@ -255,7 +434,7 @@ def create_server(port: int = DEFAULT_PORT, claude_dir: str = "", token: str = "
                   verbose: bool = False, tries: int = PORT_TRIES,
                   request_deadline: float = REQUEST_DEADLINE,
                   max_connections: int = MAX_CONNECTIONS, other_tools=None,
-                  ps_runner=None) -> MonitorServer:
+                  ps_runner=None, live_timings=None) -> MonitorServer:
     """Bind 127.0.0.1 on `port`, or the next free one, trying `tries` ports in all.
 
     Port 0 asks the OS for any free port. `request_deadline` and
@@ -263,7 +442,7 @@ def create_server(port: int = DEFAULT_PORT, claude_dir: str = "", token: str = "
     """
     token = token or new_token()
     opts = dict(verbose=verbose, request_deadline=request_deadline, max_connections=max_connections,
-                other_tools=other_tools, ps_runner=ps_runner)
+                other_tools=other_tools, ps_runner=ps_runner, live_timings=live_timings)
     if port == 0:
         return MonitorServer(0, claude_dir, token, **opts)
     last_port = min(port + tries, 65536) - 1
@@ -296,6 +475,8 @@ class RequestHandler(socketserver.BaseRequestHandler):
 
         if not host_allowed(headers.get("host"), self.server.port):
             return self._send_json(403, "forbidden", "Access denied.")
+        if method == "GET" and path in STATIC_ASSETS:
+            return self._static(path)
         params = parse_qs(query, keep_blank_values=True)
         given = params.get("t", [None])[0]
         if given is None:
@@ -306,13 +487,82 @@ class RequestHandler(socketserver.BaseRequestHandler):
         if method != "GET":
             return self._send_json(405, "method_not_allowed", "Only GET is supported.",
                                    extra=(("Allow", "GET"),))
-        if path == "/":
-            return self._send(200, self.server.index_bytes(), "text/html; charset=utf-8")
         if path == "/api/sessions":
             return self._sessions(headers)
         if path == "/api/graph":
             return self._graph(params, headers)
+        if path == "/api/stream":
+            return self._stream(params)
+        if path == "/api/agent":
+            return self._agent(params)
         return self._send_json(404, "not_found", "Not found.")
+
+    def _static(self, path):
+        body = self.server.static_bytes(path)
+        if body is None:
+            return self._send_json(404, "not_found", "Not found.")
+        return self._send(200, body, STATIC_ASSETS[path][1])
+
+    def _agent(self, params):
+        sids, aids = params.get("session", []), params.get("agent", [])
+        sid = sids[0] if len(sids) == 1 else None
+        aid = aids[0] if len(aids) == 1 else None
+        try:
+            body = self.server.agent_body(sid, aid)
+        except LookupError as exc:
+            if exc.args and exc.args[0] == "agent":
+                return self._send_json(404, "unknown_agent", "Unknown agent.")
+            return self._send_json(404, "unknown_session", "Unknown session.")
+        except Exception as exc:  # never leak details; log the class name only
+            self.server.log("agent failed (%s)" % type(exc).__name__)
+            return self._send_json(500, "agent_failed", "Could not read the agent detail.")
+        return self._send(200, body, "application/json")
+
+    def _stream(self, params):
+        from ai_agent_monitoring import live
+
+        values = params.get("session")
+        if values is None:
+            sid = None
+        elif len(values) == 1 and values[0]:
+            sid = values[0]
+        else:
+            return self._send_json(404, "unknown_session", "Unknown session.")
+        hub = self.server.hub()
+        try:
+            sub = hub.subscribe(sid)
+        except live.TooManyStreams:
+            return self._send_json(503, "too_many_streams", "Too many open streams.")
+        except live.UnknownSession:
+            return self._send_json(404, "unknown_session", "Unknown session.")
+        except Exception as exc:  # never leak details; log the class name only
+            self.server.log("stream failed (%s)" % type(exc).__name__)
+            return self._send_json(500, "stream_failed", "Could not start the stream.")
+        try:
+            lines = ["HTTP/1.1 200 OK", "Date: %s" % http_date(), "Server: agentmon",
+                     "Content-Type: text/event-stream", "Connection: close"]
+            lines.extend("%s: %s" % pair for pair in SECURITY_HEADERS)
+            self.server.log("%s %s 200" % (_short(self.method), _short(self.path, self.server.token)))
+            sock = self.request
+            sock.settimeout(WRITE_TIMEOUT)
+            sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+            last = time.monotonic()
+            while True:
+                items, closed = sub.take(hub.poll)
+                if items:
+                    sock.sendall(b"".join(items))
+                    last = time.monotonic()
+                if closed:
+                    break
+                if time.monotonic() - last >= hub.heartbeat:
+                    sock.sendall(b": hb\n\n")
+                    last = time.monotonic()
+                if _peer_closed(sock):
+                    break
+        except OSError:
+            pass   # client gone or not reading (write timeout): release the slot
+        finally:
+            hub.unsubscribe(sub)
 
     def _sessions(self, headers):
         try:
@@ -447,6 +697,21 @@ def etag_matches(values, tag: str) -> bool:
             if item == "*" or item == tag:
                 return True
     return False
+
+
+def _peer_closed(sock) -> bool:
+    """True if the client closed (or sent anything more: one request per connection)."""
+    import select
+
+    try:
+        if hasattr(select, "poll"):     # no FD_SETSIZE limit, unlike select()
+            p = select.poll()
+            p.register(sock, select.POLLIN | select.POLLHUP | select.POLLERR)
+            return bool(p.poll(0))
+        readable, _, _ = select.select([sock], [], [], 0)
+        return bool(readable)
+    except (OSError, ValueError):
+        return True
 
 
 def _head_end(buf: bytes) -> int:

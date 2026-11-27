@@ -176,10 +176,14 @@ class OtherTool:
 
 
 class ScanResult:
-    __slots__ = ("sessions", "other_tools", "ps_ok")
+    """One scan. `statuses` maps each live session id to its session file's
+    `status` (`busy` / `idle` / None), which the live stream passes to the graph."""
 
-    def __init__(self, sessions, other_tools, ps_ok):
+    __slots__ = ("sessions", "other_tools", "ps_ok", "statuses")
+
+    def __init__(self, sessions, other_tools, ps_ok, statuses=None):
         self.sessions, self.other_tools, self.ps_ok = sessions, other_tools, ps_ok
+        self.statuses = statuses if statuses is not None else {}
 
 
 def _read_session_files(guard: FsGuard) -> List[dict]:
@@ -384,7 +388,8 @@ def scan(claude_dir: str, now: Optional[float] = None, ps=run_ps,
                 continue  # show the top process of a tool once
             tools.append(OtherTool(p.name[:MAX_NAME], p.pid, table.tree_rss(p.pid),
                                    table.tree_cpu(p.pid), p.age))
-    return ScanResult(sessions, tools, table is not None)
+    statuses = {sid: rec["status"] for sid, rec in live_by_sid.items()}
+    return ScanResult(sessions, tools, table is not None, statuses)
 
 
 def _session_from(rec: dict, sid: str, entries, projects: str, now: float, live: bool) -> Session:

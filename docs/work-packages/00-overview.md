@@ -8,10 +8,10 @@ Status values: Designed / Approved / Building / Audited / Committed / Deferred. 
 | --- | --- | --- | :-: | :-: | :-: | :-: | :-: | --- |
 | WP-01 | Skeleton: package, `agentmon` command, local server, token/Host check, synthetic fixtures, test runner, `scripts/measure.sh` | - | ✓ | ✓ | ✓ | ✓ AUD-01 | ✓ fa05e08 | Committed |
 | WP-02 | Session discovery: sessions/*.json, `ps` tree RAM, idle, background tasks, other-tool cards | WP-01 | ✓ | ✓ | ✓ | ✓ AUD-02 | ✓ 6122bb2 | Committed |
-| WP-03 | Agent graph: incremental readers, direct + workflow + nested agents, statuses, tokens, edges | WP-01 | ✓ | ✓ | ✓ | ✓ AUD-03 | - | Audited - awaiting owner commit |
-| WP-04 | Live stream: SSE snapshot + deltas, client-gated polling, idle shutdown, `/api/agent` detail | WP-02, WP-03 | ✓ | ✓ | - | - | - | Approved |
-| WP-05 | Page shell: three columns, session list, tree, detail, filters, search, presentation mode | WP-04 | ✓ | ✓ | - | - | - | Approved |
-| WP-06 | Star map: Canvas2D layers, projection, layout, clusters, labels, edges, navigation, reduced motion | WP-05 | ✓ | ✓ | - | - | - | Approved |
+| WP-03 | Agent graph: incremental readers, direct + workflow + nested agents, statuses, tokens, edges | WP-01 | ✓ | ✓ | ✓ | ✓ AUD-03 | ✓ 273c03a | Committed |
+| WP-04 | Live stream: SSE snapshot + deltas, client-gated polling, idle shutdown, `/api/agent` detail | WP-02, WP-03 | ✓ | ✓ | ✓ | ✓ AUD-04 | - | Audited - awaiting owner commit |
+| WP-05 | Page shell: three columns, session list, tree, detail, filters, search, presentation mode | WP-04 | ✓ | ✓ | ✓ | ✓ AUD-05 | - | Audited - awaiting owner commit |
+| WP-06 | Star map: Canvas2D layers, projection, layout, clusters, labels, edges, navigation, reduced motion | WP-05 | ✓ | ✓ | ✓ | ✓ AUD-06 | - | Audited - awaiting owner commit |
 | WP-07 | Release: measured budget on real + synthetic data, README, CI workflow for owner's repo | WP-06 | ✓ | ✓ | - | - | - | Approved |
 
 ```mermaid

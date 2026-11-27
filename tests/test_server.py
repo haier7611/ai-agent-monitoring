@@ -119,7 +119,12 @@ class LiveServerTests(unittest.TestCase):
         self.assertEqual(headers["content-type"], "text/html; charset=utf-8")
         self.assertEqual(headers["connection"], "close")
         self.assertIn(b"<title>AI Agent Monitoring</title>", body)
-        self.assertNotIn(b"<script", body.lower())  # nothing that needs a CSP exception
+        # Nothing that needs a CSP exception: no inline script or style, scripts by src only.
+        low = body.lower()
+        self.assertEqual(low.count(b"<script"), low.count(b"<script src=\"/") + low.count(b"<script type=\"module\" src=\"/"))
+        self.assertNotIn(b"<style", low)
+        self.assertNotIn(b" style=", low)
+        self.assertNotIn(b"javascript:", low)
 
     def test_valid_token_in_header(self):
         status, headers, _ = self.request(path="/", headers={"X-Token": self.token})
@@ -138,15 +143,16 @@ class LiveServerTests(unittest.TestCase):
     # --- token failures ------------------------------------------------------
 
     def test_missing_token_403(self):
-        status, headers, body = self.request(path="/")
+        status, headers, body = self.request(path="/api/sessions")
         self.assertEqual(status, 403)
         self.assertSecurityHeaders(headers)
         self.assertJsonError(body, "forbidden")
 
     def test_wrong_token_403(self):
-        for path, hdrs in (("/?t=wrong", {}), ("/?t=", {}), ("/?t=" + self.token[:-1], {}),
-                           ("/?t=" + self.token + "x", {}), ("/", {"X-Token": "wrong"}),
-                           ("/?T=" + self.token, {}), ("/?t=wrong", {"X-Token": self.token})):
+        api = "/api/sessions"
+        for path, hdrs in ((api + "?t=wrong", {}), (api + "?t=", {}), (api + "?t=" + self.token[:-1], {}),
+                           (api + "?t=" + self.token + "x", {}), (api, {"X-Token": "wrong"}),
+                           (api + "?T=" + self.token, {}), (api + "?t=wrong", {"X-Token": self.token})):
             status, _, body = self.request(path=path, headers=hdrs)
             self.assertEqual(status, 403, (path, hdrs))
             self.assertJsonError(body, "forbidden")
@@ -154,7 +160,7 @@ class LiveServerTests(unittest.TestCase):
     def test_duplicate_x_token_header_403(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         try:
-            conn.putrequest("GET", "/", skip_host=True)
+            conn.putrequest("GET", "/api/sessions", skip_host=True)
             conn.putheader("Host", "127.0.0.1:%d" % self.port)
             conn.putheader("X-Token", self.token)
             conn.putheader("X-Token", self.token)

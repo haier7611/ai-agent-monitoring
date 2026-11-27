@@ -70,7 +70,8 @@ class CliTests(unittest.TestCase):
         try:
             self.assertIsNotNone(p.port, p.first_line)
             self.assertEqual(get(p.port, "/?t=" + p.token), 200)
-            self.assertEqual(get(p.port, "/"), 403)
+            self.assertEqual(get(p.port, "/"), 200)               # the page needs no token (WP-04)
+            self.assertEqual(get(p.port, "/api/sessions"), 403)  # data does
         finally:
             code, out, err = p.stop()
         self.assertEqual(code, 0)

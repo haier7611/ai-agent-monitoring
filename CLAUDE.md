@@ -20,6 +20,7 @@ Python 3.9+ standard library only (no third-party runtime packages). Front end: 
 ## Commands
 
 - run: `python3 -m ai_agent_monitoring` (installed command `agentmon`) | test: `python3 -m unittest discover -s tests` | budget: `scripts/measure.sh`
+- dev only (front end): `node --test 'tests/js/*.test.mjs'` - Node is never a runtime dependency
 
 ## Hard rules
 

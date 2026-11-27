@@ -4,10 +4,114 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
 <title>AI Agent Monitoring</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/map.js"></script>
+<script type="module" src="/app.js"></script>
 </head>
 <body>
-<h1>AI Agent Monitoring</h1>
-<p>The monitor is running. The session list and agent map arrive in a later version.</p>
+<p id="no-token" class="no-token" hidden>Open the link printed by agentmon in the terminal.</p>
+<div id="stopped" class="banner" role="alert" hidden>Monitor stopped - restart agentmon</div>
+
+<header class="top">
+  <span class="brand">AI Agent Monitoring</span>
+  <span class="muted small">local - read-only</span>
+  <span id="live-count" class="small chrome">-</span>
+  <span class="spacer"></span>
+  <button id="attn-chip" class="chip-attn" type="button" hidden>⚠ <span id="attn-n">0</span> need attention</button>
+  <button id="present-btn" class="toggle" type="button" aria-pressed="false">Presentation mode: off</button>
+  <span id="monitor-rss" class="mono tiny muted" hidden></span>
+</header>
+
+<div class="cols">
+  <aside class="col col-sessions" aria-labelledby="sessions-h">
+    <div class="col-head">
+      <h2 id="sessions-h" class="eyebrow">Sessions</h2>
+      <div class="seg" role="group" aria-label="Sort sessions">
+        <button type="button" class="seg-btn" data-sort="recent" aria-pressed="true">Recent</button>
+        <button type="button" class="seg-btn" data-sort="ram" aria-pressed="false">RAM</button>
+      </div>
+    </div>
+    <div class="seg" role="group" aria-label="Filter sessions">
+      <button type="button" class="seg-btn" data-sfilter="all" aria-pressed="true">All</button>
+      <button type="button" class="seg-btn" data-sfilter="idle" aria-pressed="false">Idle over 1 h</button>
+    </div>
+    <p id="idle-line" class="idle-line" hidden></p>
+    <div id="session-list" class="session-list"></div>
+    <p id="sessions-empty" class="empty" hidden>No Claude Code sessions found in ~/.claude/sessions</p>
+    <h2 id="tools-h" class="eyebrow" hidden>Other AI tools</h2>
+    <div id="tool-list" class="session-list"></div>
+  </aside>
+
+  <main class="col col-centre">
+    <div class="centre-head">
+      <div class="title-block">
+        <h1 id="session-title">Pick a session</h1>
+        <span id="session-stats" class="muted small"></span>
+      </div>
+      <div class="controls">
+        <div class="seg" role="group" aria-label="Filter agents">
+          <button type="button" class="seg-btn" data-filter="all" aria-pressed="true">All</button>
+          <button type="button" class="seg-btn" data-filter="attention" aria-pressed="false">Needs attention</button>
+          <button type="button" class="seg-btn" data-filter="working" aria-pressed="false">Working</button>
+        </div>
+        <label class="find">Find
+          <input id="search" class="input" type="search" placeholder="name, model, status" autocomplete="off" spellcheck="false" maxlength="100">
+        </label>
+        <button id="search-go" class="btn" type="button">Go</button>
+      </div>
+    </div>
+    <section class="map-box" aria-label="Agent map">
+      <canvas id="map" class="map-canvas" tabindex="0" aria-label="Agent map. Arrows rotate, plus and minus zoom, F fits."></canvas>
+      <p id="map-empty" class="map-empty">Pick a session</p>
+      <div class="legend" aria-label="Legend">
+        <span class="legend-models">
+          <span class="lm"><span class="dot fam-opus"></span>Opus</span>
+          <span class="lm"><span class="dot fam-fable"></span>Fable</span>
+          <span class="lm"><span class="dot fam-sonnet"></span>Sonnet</span>
+          <span class="lm"><span class="dot fam-haiku"></span>Haiku</span>
+          <span class="lm"><span class="dot fam-other"></span>Other</span>
+        </span>
+        <span class="muted">long rays = working - ✕ failed - ! quiet - hollow = waiting - small point = done</span>
+        <span class="muted">ringed white star = workflow (ring = phases)</span>
+      </div>
+      <div class="map-tools">
+        <button id="orbit-btn" class="btn btn-map" type="button" aria-pressed="false">Orbit off</button>
+        <button id="zoom-out" class="btn btn-map btn-sq" type="button" aria-label="Zoom out">−</button>
+        <button id="zoom-in" class="btn btn-map btn-sq" type="button" aria-label="Zoom in">+</button>
+        <button id="fit-btn" class="btn btn-map" type="button">Fit</button>
+        <button id="collapse-btn" class="btn btn-map" type="button">Collapse all</button>
+        <button id="motion-btn" class="btn btn-map" type="button" aria-pressed="false">Reduced motion: off</button>
+        <span class="map-hint">Drag to rotate - Shift+drag to pan - scroll to zoom</span>
+      </div>
+    </section>
+  </main>
+
+  <aside class="col col-side">
+    <div class="side-head">
+      <h2 class="eyebrow">Agents <span id="agent-total"></span></h2>
+      <span class="tiny muted">click to find on map</span>
+    </div>
+    <div id="tree" class="tree" role="region" aria-label="Agent list" tabindex="-1">
+      <div id="tree-spacer" class="tree-spacer"></div>
+      <p id="tree-empty" class="empty tree-empty">No agents in this session yet</p>
+    </div>
+    <section id="detail" class="detail" aria-live="polite" aria-label="Agent detail">
+      <p id="detail-empty" class="muted small">Select an agent on the map or in the list.</p>
+      <div id="detail-body" hidden>
+        <div class="detail-title">
+          <span id="d-dot" class="dot"></span>
+          <h2 id="d-name"></h2>
+        </div>
+        <div id="d-stats" class="stat-grid"></div>
+        <div class="d-block"><span class="d-k">Task</span><p id="d-task" class="d-text"></p></div>
+        <div class="d-block"><span class="d-k">Last steps</span><ol id="d-steps" class="d-steps"></ol></div>
+        <div class="d-block"><span class="d-k">Result</span><p id="d-result" class="d-text"></p></div>
+        <div class="d-block"><span class="d-k">Messages</span><ul id="d-msgs" class="d-steps"></ul></div>
+      </div>
+    </section>
+  </aside>
+</div>
 </body>
 </html>

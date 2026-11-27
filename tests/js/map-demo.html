@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Star map demo (dev only)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #070B16; color: #E2E8F0; font: 13px system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .wrap { position: relative; height: 100%; }
+  #map { display: block; width: 100%; height: 100%; outline: none; cursor: grab; }
+  .bar { position: absolute; left: 12px; bottom: 12px; display: flex; gap: 6px; flex-wrap: wrap; }
+  .bar button { min-height: 32px; padding: 6px 12px; border-radius: 6px; border: 1px solid #2A3557; background: rgba(16,23,44,0.9); color: #E2E8F0; font: inherit; cursor: pointer; }
+  .bar button[aria-pressed="true"] { background: #1E2A4D; border-color: #94A3B8; }
+  .perf { position: absolute; right: 12px; top: 10px; padding: 6px 10px; border-radius: 6px; background: rgba(11,17,34,0.85); border: 1px solid #1E2A4D; font: 12px ui-monospace, Menlo, monospace; color: #A3B1C6; white-space: pre; }
+  .sel { position: absolute; left: 12px; top: 10px; color: #A3B1C6; font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <canvas id="map"></canvas>
+  <div class="sel" id="sel">No selection</div>
+  <div class="perf" id="perf" aria-live="off">-</div>
+  <div class="bar">
+    <button id="zo" aria-label="Zoom out">-</button>
+    <button id="zi" aria-label="Zoom in">+</button>
+    <button id="fit">Fit</button>
+    <button id="col">Collapse all</button>
+    <button id="orb" aria-pressed="false">Orbit</button>
+    <button id="rm" aria-pressed="false">Reduced motion</button>
+    <button id="pres" aria-pressed="false">Presentation</button>
+    <button id="add">Add 20 agents</button>
+    <button id="att">Filter: needs attention</button>
+  </div>
+</div>
+<script src="../../ai_agent_monitoring/static/map.js"></script>
+<script src="map-demo-data.js"></script>
+<script>
+  // Query: ?static (nothing working), ?dense (8 quiet agents in one phase), ?expand=<wfId>, ?select=<agentId>, ?bench (synchronous redraw timing)
+  var q = new URLSearchParams(location.search);
+  var graph = makeDemoGraph({ allDone: q.has('static'), denseQuiet: q.has('dense') });
+  var canvas = document.getElementById('map');
+  var map = AgentMap.create(canvas, {
+    onSelect: function (id) { document.getElementById('sel').textContent = id ? 'Selected: ' + id : 'No selection'; map.setSelection(id); },
+    onHover: function () {}
+  });
+  map.setGraph(graph);
+  if (q.get('expand')) map.expand(q.get('expand'));
+  if (q.get('select')) map.setSelection(q.get('select'));
+  if (q.has('zoom')) map._camera({ zoom: map._camera().zoom * parseFloat(q.get('zoom')) });
+  function press(id, on) { document.getElementById(id).setAttribute('aria-pressed', on ? 'true' : 'false'); }
+  document.getElementById('zo').onclick = function () { map.zoomOut(); };
+  document.getElementById('zi').onclick = function () { map.zoomIn(); };
+  document.getElementById('fit').onclick = function () { map.fit(); };
+  document.getElementById('col').onclick = function () { map.collapseAll(); };
+  document.getElementById('orb').onclick = function () { press('orb', map.toggleOrbit()); };
+  var rm = false, pres = false, att = false;
+  document.getElementById('rm').onclick = function () { rm = !rm; press('rm', rm); map.setReducedMotion(rm); };
+  document.getElementById('pres').onclick = function () { pres = !pres; press('pres', pres); map.setPresentation(pres); };
+  document.getElementById('att').onclick = function () {
+    att = !att;
+    map.setDim(att ? function (a) { return a.status === 'failed' || a.status === 'quiet'; } : null);
+  };
+  var added = 0;
+  document.getElementById('add').onclick = function () {
+    var agents = graph.agents.slice(), edges = graph.edges.slice();
+    for (var i = 0; i < 20; i++, added++) {
+      var id = 'x' + added + 'aa';
+      agents.push({ id: id, parentId: 'main', kind: 'direct', name: 'late agent ' + (added + 1), type: 'general-purpose', model: 'claude-haiku-5', family: 'haiku', status: 'working', phase: null, workflowId: null, startedAt: null, lastActivity: null, endedAt: null, tokens: { in: 0, out: 0, cacheRead: 0, cacheWrite: 0 } });
+      edges.push({ from: 'main', to: id, kind: 'started', count: 1, summary: '' });
+    }
+    graph = Object.assign({}, graph, { agents: agents, edges: edges });
+    map.setGraph(graph);
+  };
+  var perf = document.getElementById('perf');
+  function showPerf() {
+    var s = map._stats();
+    perf.textContent = graph.agents.length + ' agents\navg frame ' + s.avgFrameMs.toFixed(2) + ' ms\nframes in last 10 s ' + s.framesLast10s + '\nloop ' + (s.interval ? Math.round(1000 / s.interval) + ' fps' : 'on change');
+  }
+  setInterval(showPerf, 1000); showPerf();
+  if (q.has('bench')) {
+    // full redraw (static + animation layer) while rotating, as during a drag
+    // getImageData forces the GPU canvas to finish each frame, so the figure is the real cost
+    var n = 60, ctx = canvas.getContext('2d'), t0 = performance.now();
+    for (var i = 0; i < n; i++) { var c = map._camera(); map._camera({ yaw: c.yaw + 0.01 }); map._redrawNow(); ctx.getImageData(0, 0, 1, 1); }
+    var ms = (performance.now() - t0) / n;
+    document.title = 'bench ' + ms.toFixed(2) + ' ms';
+    var out = document.createElement('div'); out.id = 'bench'; out.textContent = 'bench full redraw ' + ms.toFixed(2) + ' ms'; document.body.appendChild(out);
+    showPerf();
+  }
+</script>
+</body>
+</html>
