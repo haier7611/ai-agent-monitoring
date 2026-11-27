@@ -8,7 +8,9 @@
 # five times and compares the median with the spec 7 idle budget (12 MB). Then
 # times one GET /api/sessions scan of the 300-agent fixture plus 30 extra sessions
 # (scripts/scan_rss.py) and compares the RSS after it with the 25 MB limit. Then
-# floods it with 2000 half-finished connections (scripts/flood_rss.py) and
+# builds the 300-agent session's graph through GET /api/graph (scripts/graph_rss.py,
+# fixture has two ~3 MB journal result lines): first-build peak vs 45 MB, steady
+# after five more (incremental) requests vs 25 MB, plus build time. Then floods it with 2000 half-finished connections (scripts/flood_rss.py) and
 # compares the peak with the 25 MB steady limit.
 # ADR-010: limits are enforced only on /usr/bin/python3; any other interpreter
 # prints its figures "(reported only, ADR-010)" and exits 0.
@@ -18,6 +20,7 @@ set -euo pipefail
 
 BUDGET_KB=$((12 * 1024))
 FLOOD_BUDGET_KB=$((25 * 1024))
+GRAPH_PEAK_KB=$((45 * 1024))
 FLOOD_CONNECTIONS=2000
 SAMPLES=5
 
@@ -78,6 +81,8 @@ mb() { awk -v k="$1" 'BEGIN { printf "%.1f", k / 1024 }'; }
 
 read -r scan_ms scan_kb scan_count < <("$PYTHON" scripts/scan_rss.py "$TMP/out" "$PID")
 
+read -r graph_ms graph_peak_kb graph_steady_kb graph_agents graph2_ms < <("$PYTHON" scripts/graph_rss.py "$TMP/out" "$PID")
+
 port="$(sed -n 's#.*http://127\.0\.0\.1:\([0-9]*\)/.*#\1#p' "$TMP/out")"
 flood_kb="$("$PYTHON" scripts/flood_rss.py "$port" "$PID" "$FLOOD_CONNECTIONS")"
 sleep 1
@@ -92,12 +97,15 @@ fi
 
 echo "Python $version ($PYTHON) - idle RSS median $(mb "$median_kb") MB (min $(mb "$min_kb"), max $(mb "$max_kb"), $SAMPLES samples)$footprint_text; budget 12 MB$note"
 echo "Python $version - one /api/sessions scan ($scan_count sessions, 300-agent fixture + 30): ${scan_ms} ms, RSS after $(mb "$scan_kb") MB; limit 25 MB$note"
+echo "Python $version - first /api/graph build ($graph_agents agents incl. main): ${graph_ms} ms, peak RSS $(mb "$graph_peak_kb") MB (limit 45); steady $(mb "$graph_steady_kb") MB (limit 25); next refresh ${graph2_ms} ms$note"
 echo "Python $version - flood of $FLOOD_CONNECTIONS connections: peak RSS $(mb "$flood_kb") MB; limit 25 MB$note"
 
 status=0
 if (( enforce )); then
   if (( median_kb > BUDGET_KB )); then echo "OVER BUDGET (idle)" >&2; status=1; fi
   if (( scan_kb > FLOOD_BUDGET_KB )); then echo "OVER BUDGET (scan)" >&2; status=1; fi
+  if (( graph_peak_kb > GRAPH_PEAK_KB )); then echo "OVER BUDGET (graph peak)" >&2; status=1; fi
+  if (( graph_steady_kb > FLOOD_BUDGET_KB )); then echo "OVER BUDGET (graph steady)" >&2; status=1; fi
   if (( flood_kb > FLOOD_BUDGET_KB )); then echo "OVER BUDGET (flood)" >&2; status=1; fi
 fi
 exit "$status"

@@ -110,18 +110,21 @@ class ShapeTests(unittest.TestCase):
     def test_direct_agents_link_by_tool_use_id(self):
         s = self.info["sessions"]["small"]
         path = os.path.join(self.root, "projects", s["project"], s["sessionId"] + ".jsonl")
-        tool_uses, results = {}, {}
+        tool_uses, results, notes = {}, {}, []
         for x in lines(path):
             obj = json.loads(x)
-            for c in (obj.get("message") or {}).get("content") or []:
+            if obj["type"] == "queue-operation" and "<task-notification>" in obj.get("content", ""):
+                notes.append(obj["content"])
+            content = (obj.get("message") or {}).get("content")
+            for c in content if isinstance(content, list) else []:
                 if isinstance(c, dict) and c.get("type") == "tool_use":
                     tool_uses[c["id"]] = c
                 if isinstance(c, dict) and c.get("type") == "tool_result":
-                    results[c["tool_use_id"]] = c
+                    results[c["tool_use_id"]] = obj.get("toolUseResult")
         agents = [c for c in tool_uses.values() if c["name"] == "Agent"]
         self.assertEqual(len(agents), 3)
         for c in agents:
-            self.assertEqual(sorted(c["input"]), ["description", "model", "prompt"])
+            self.assertTrue({"description", "model", "prompt"} <= set(c["input"]))
         sends = [c for c in tool_uses.values() if c["name"] == "SendMessage"]
         self.assertEqual(len(sends), 1)
         self.assertTrue({"to", "summary"} <= set(sends[0]["input"]))
@@ -130,7 +133,12 @@ class ShapeTests(unittest.TestCase):
                                    "agent-%s.meta.json" % agent_id)) as fh:
                 meta = json.load(fh)
             self.assertIn(meta["toolUseId"], tool_uses)
-            self.assertEqual(meta["toolUseId"] in results, a["state"] == "done")
+            tur = results[meta["toolUseId"]]   # every call returns at once (async) or at the end (sync)
+            self.assertIn(tur["status"], ("async_launched", "completed"))
+            self.assertEqual(tur["agentId"], agent_id)
+            done = tur["status"] == "completed" or any(
+                "<task-id>%s</task-id>" % agent_id in n and "<status>completed</status>" in n for n in notes)
+            self.assertEqual(done, a["state"] == "done")
 
     def test_meta_variants(self):
         metas = []
@@ -159,7 +167,7 @@ class ShapeTests(unittest.TestCase):
     def test_agent_logs_carry_usage_and_model(self):
         logs = glob.glob(os.path.join(self.session_dir("large"), "subagents", "**", "agent-*.jsonl"),
                          recursive=True)
-        self.assertEqual(len(logs), 300)
+        self.assertEqual(len(logs), 297)   # 3 waiting workflow agents have no log yet
         found = 0
         for x in lines(logs[0]):
             obj = json.loads(x)
@@ -170,15 +178,26 @@ class ShapeTests(unittest.TestCase):
                 found += 1
         self.assertGreater(found, 0)
 
-    def test_failed_direct_agent_has_error_result(self):
+    def test_failed_direct_agents(self):
+        """One failed launch (is_error, string toolUseResult) and three failed
+        task notifications (real shapes, Claude Code 2.1.312)."""
         s = self.info["sessions"]["large"]
         path = os.path.join(self.root, "projects", s["project"], s["sessionId"] + ".jsonl")
-        errors = 0
+        errors, failed_notes, notif_users = 0, 0, 0
         for x in lines(path):
-            for c in (json.loads(x).get("message") or {}).get("content") or []:
+            obj = json.loads(x)
+            if obj["type"] == "queue-operation":
+                failed_notes += "<status>failed</status>" in obj.get("content", "")
+            if (obj.get("origin") or {}).get("kind") == "task-notification":
+                notif_users += 1
+            content = (obj.get("message") or {}).get("content")
+            for c in content if isinstance(content, list) else []:
                 if isinstance(c, dict) and c.get("type") == "tool_result" and c.get("is_error"):
                     errors += 1
-        self.assertEqual(errors, 4)
+                    self.assertIsInstance(obj["toolUseResult"], str)
+        self.assertEqual(errors, 1)
+        self.assertEqual(failed_notes, 3)
+        self.assertEqual(notif_users, 11)   # 8 completed + 3 failed
 
     def test_workflows_journals_and_scripts(self):
         large = self.session_dir("large")

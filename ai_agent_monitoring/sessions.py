@@ -71,6 +71,14 @@ def project_name(cwd: str) -> str:
     return os.path.basename(cwd.rstrip("/")) if cwd else ""
 
 
+def folder_tail(folder: str) -> str:
+    """Last `-`-separated part of a `projects/` folder name, used when no cwd is
+    known. The full folder name spells the whole cwd path, which is not served
+    (AUD-02); a real name that holds `-` cannot be recovered from it."""
+    parts = [p for p in folder.split("-") if p]
+    return parts[-1] if parts else ""
+
+
 def safe_id(value) -> bool:
     return isinstance(value, str) and 0 < len(value) <= 64 and all(ch in _SAFE_ID for ch in value)
 
@@ -119,6 +127,41 @@ def pid_exists(pid: int) -> bool:
     except (OSError, OverflowError, ValueError):
         return False
     return True
+
+
+def record_live(rec: dict, proc, now: float) -> bool:
+    """Live rule of spec 4.3 for one valid session record and its `ps` row (or None)."""
+    if proc is None or not looks_like_claude(proc.name):
+        return False
+    if rec["startedAt"] is not None:
+        return (now - proc.age) - rec["startedAt"] <= PID_REUSE_SLACK
+    return True
+
+
+def session_state(claude_dir: str, session_id: str, now: Optional[float] = None, ps=None):
+    """(live, status) of one session, for the graph fallback endpoint.
+
+    Same rule as `scan` (spec 4.3) but `ps` asks about the session's pid only
+    (`ps -o ... -p <pid>`), so it stays cheap. `status` is the session file's
+    `busy` / `idle` (None if missing). If `ps` fails, liveness falls back to
+    `kill(pid, 0)`.
+    """
+    now = time.time() if now is None else now
+    guard = FsGuard(claude_dir)
+    for rec in _read_session_files(guard):
+        if rec["sessionId"] != session_id:
+            continue
+        if ps is None:
+            snap = run_ps(argv=("/bin/ps", "-o", "pid=,ppid=,rss=,%cpu=,etime=,comm=", "-p", str(rec["pid"])))
+        else:
+            snap = ps()
+        if snap is None:
+            live = pid_exists(rec["pid"])
+        else:
+            live = record_live(rec, snap.get(rec["pid"]), now)
+        if live:
+            return True, rec["status"]
+    return False, None
 
 
 class OtherTool:
@@ -236,6 +279,8 @@ def _walk_session_dir(path: str):
     Agents = `subagents/agent-*.meta.json` and `subagents/workflows/<run>/agent-*.meta.json`.
     """
     newest, agents, seen = None, 0, 0
+    if os.path.islink(path):
+        return newest, agents   # never follow a planted link out of projects/ (AUD-02)
     stack = [(path, 0, ())]
     while stack and seen < WALK_MAX_ENTRIES:
         current, depth, parts = stack.pop()
@@ -296,13 +341,7 @@ def scan(claude_dir: str, now: Optional[float] = None, ps=run_ps,
     live_by_sid, dead_by_sid = {}, {}
     for rec in records:
         pid = rec["pid"]
-        if table is not None:
-            proc = table.get(pid)
-            live = proc is not None and looks_like_claude(proc.name)
-            if live and rec["startedAt"] is not None:
-                live = (now - proc.age) - rec["startedAt"] <= PID_REUSE_SLACK
-        else:
-            live = pid_exists(pid)
+        live = record_live(rec, table.get(pid), now) if table is not None else pid_exists(pid)
         target = live_by_sid if live else dead_by_sid
         target.setdefault(rec["sessionId"], rec)
 
@@ -358,7 +397,7 @@ def _session_from(rec: dict, sid: str, entries, projects: str, now: float, live:
         newest, agents = _walk_session_dir(os.path.join(projects, folder, sid))
         if newest is not None and newest > idle_since:
             idle_since = newest
-    project = project_name(rec["cwd"]) or rec.get("_folder", "")
+    project = project_name(rec["cwd"]) or folder_tail(rec.get("_folder", ""))
     if not live:
         state = "ended"
     elif rec["status"] == "busy":
@@ -378,7 +417,7 @@ def session_api(s: Session) -> dict:
     """Only the spec 4.3 card fields. `cwd` and CPU are not served."""
     return {
         "id": s.id,
-        "pid": s.pid or None,
+        "pid": (s.pid or None) if s.live else None,   # an ended session's pid may be reused
         "project": s.project,
         "entrypoint": s.entrypoint,
         "state": s.state,

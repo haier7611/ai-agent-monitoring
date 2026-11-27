@@ -14,6 +14,7 @@ from unittest import mock
 
 import support
 from ai_agent_monitoring import server as srv
+from fixtures import make_fixtures as mf
 
 SEC_HEADERS = {
     "content-security-policy": "default-src 'self'",
@@ -569,6 +570,176 @@ class SessionsEndpointTests(unittest.TestCase):
         self.assertFalse(srv.etag_matches(['"y"'], '"x"'))
         self.assertTrue(srv.etag_matches(['"y"', 'W/"x"'], '"x"'))
 
+
+
+class ScanLockTests(unittest.TestCase):
+    """Parallel /api/sessions requests never run `ps` at the same time (AUD-02)."""
+
+    def test_parallel_requests_run_one_ps_at_a_time(self):
+        from ai_agent_monitoring import procs
+        fx = support.FixtureDir(huge_line_bytes=1024)
+        state = {"now": 0, "max": 0, "calls": 0}
+        guard = threading.Lock()
+
+        def slow_ps():
+            with guard:
+                state["now"] += 1
+                state["calls"] += 1
+                state["max"] = max(state["max"], state["now"])
+            time.sleep(0.15)
+            with guard:
+                state["now"] -= 1
+            return procs.parse_ps("  1  0 9000 0.0 01:00:00 /sbin/launchd\n")
+
+        server = srv.create_server(port=0, claude_dir=fx.root, ps_runner=slow_ps, other_tools=())
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.daemon = True
+        thread.start()
+        try:
+            results = []
+
+            def hit():
+                conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=10)
+                try:
+                    conn.request("GET", "/api/sessions?t=" + server.token,
+                                 headers={"Host": "127.0.0.1:%d" % server.port})
+                    results.append(conn.getresponse().status)
+                finally:
+                    conn.close()
+            workers = [threading.Thread(target=hit) for _ in range(4)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join(10)
+            self.assertEqual(results, [200] * 4)
+            self.assertEqual(state["calls"], 4)
+            self.assertEqual(state["max"], 1)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+            fx.remove()
+
+
+class GraphEndpointTests(unittest.TestCase):
+    """GET /api/graph on a fixture (WP-03)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fx = support.FixtureDir(huge_line_bytes=4 * 1024 * 1024)
+        cls.sid = cls.fx.info["sessions"]["large"]["sessionId"]
+        cls.server = srv.create_server(port=0, claude_dir=cls.fx.root)
+        cls.port, cls.token = cls.server.port, cls.server.token
+        cls.thread = threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": 0.05})
+        cls.thread.daemon = True
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(5)
+        cls.fx.remove()
+
+    def get(self, query, token=True, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            path = "/api/graph?" + query + ("&t=" + self.token if token else "")
+            conn.putrequest("GET", path, skip_host=True, skip_accept_encoding=True)
+            conn.putheader("Host", "127.0.0.1:%d" % self.port)
+            for k, v in (headers or {}).items():
+                conn.putheader(k, v)
+            conn.endheaders()
+            resp = conn.getresponse()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+        finally:
+            conn.close()
+
+    def test_graph_json_allow_listed(self):
+        status, headers, body = self.get("session=" + self.sid)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "application/json")
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(list(data), ["session", "live", "agents", "workflows", "edges"])
+        self.assertEqual(data["session"], self.sid)
+        self.assertFalse(data["live"])          # fixture pid 41002 is not running
+        self.assertEqual(len(data["agents"]), 301)
+        for a in data["agents"]:
+            self.assertEqual(sorted(a), sorted(["id", "parentId", "kind", "name", "type", "model", "family", "status",
+                                                "phase", "workflowId", "startedAt", "lastActivity",
+                                                "endedAt", "tokens"]))
+        for marker in (b"Synthetic message body", b"Synthetic prompt", b"Synthetic result", b"/Users/dev",
+                       b"xxxxxxxxxxxx", b"step 0 ok"):
+            self.assertNotIn(marker, body)
+
+    def test_etag_304_and_incremental(self):
+        status, headers, body = self.get("session=" + self.sid)
+        tag = headers["etag"]
+        self.assertEqual(tag, srv.etag(body))
+        read_before = self.server._graph.bytes_read
+        status, h2, b2 = self.get("session=" + self.sid, headers={"If-None-Match": tag})
+        self.assertEqual(status, 304)
+        self.assertEqual(b2, b"")
+        self.assertEqual(self.server._graph.bytes_read, read_before)   # nothing re-read
+
+    def test_403_without_token(self):
+        status, _, body = self.get("session=" + self.sid, token=False)
+        self.assertEqual(status, 403)
+        self.assertNotIn(b"agents", body)
+
+    def test_404_unknown_or_bad_session(self):
+        for query in ("session=no-such-session", "session=../../etc", "session=", "",
+                      "session=%s&session=%s" % (self.sid, self.sid), "session=" + "a" * 80):
+            status, _, body = self.get(query)
+            self.assertEqual(status, 404, query)
+            self.assertEqual(json.loads(body.decode())["error"], "unknown_session")
+
+    def test_failure_is_500_without_details(self):
+        with mock.patch.object(self.server, "graph_body", side_effect=RuntimeError("boom /secret")):
+            status, _, body = self.get("session=" + self.sid)
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(body.decode())["error"], "graph_failed")
+        self.assertNotIn(b"secret", body)
+
+    def ps_row(self, age, comm="claude"):
+        from ai_agent_monitoring import procs
+        h, rest = divmod(int(age), 3600)
+        text = "%6d 1 300000 1.0 %02d:%02d:%02d %s\n" % (41002, h, rest // 60, rest % 60, comm)
+        return procs.parse_ps(text)
+
+    def test_live_session_uses_one_pid_ps(self):
+        started = mf.DEFAULT_NOW - 3 * 3600          # fixture startedAt
+        seen = []
+
+        def fake_run_ps(argv=None, timeout=None):
+            seen.append(tuple(argv))
+            return self.ps_row(time.time() - started)
+        with mock.patch("ai_agent_monitoring.sessions.run_ps", fake_run_ps):
+            status, _, body = self.get("session=" + self.sid)
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode())
+        self.assertTrue(data["live"])
+        self.assertEqual(data["agents"][0]["status"], "working")   # session file says busy
+        self.assertEqual(seen, [("/bin/ps", "-o", "pid=,ppid=,rss=,%cpu=,etime=,comm=", "-p", "41002")])
+
+    def test_reused_pid_is_not_live(self):
+        """The pid exists but started long after the session: reused (spec 4.3)."""
+        with mock.patch("ai_agent_monitoring.sessions.run_ps", lambda argv=None, timeout=None: self.ps_row(60)):
+            status, _, body = self.get("session=" + self.sid)
+        data = json.loads(body.decode())
+        self.assertFalse(data["live"])
+        self.assertEqual(data["agents"][0]["status"], "done")
+        with mock.patch("ai_agent_monitoring.sessions.run_ps",
+                        lambda argv=None, timeout=None: self.ps_row(time.time() - mf.DEFAULT_NOW + 3 * 3600,
+                                                                    comm="python3")):
+            _, _, body = self.get("session=" + self.sid)
+        self.assertFalse(json.loads(body.decode())["live"])        # other program on the pid
+
+    def test_ps_failure_falls_back_to_pid_exists(self):
+        with mock.patch("ai_agent_monitoring.sessions.run_ps", lambda argv=None, timeout=None: None), \
+                mock.patch("ai_agent_monitoring.sessions.pid_exists", return_value=True):
+            _, _, body = self.get("session=" + self.sid)
+        self.assertTrue(json.loads(body.decode())["live"])
 
 if __name__ == "__main__":
     unittest.main()

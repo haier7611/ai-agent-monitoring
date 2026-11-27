@@ -3,13 +3,13 @@
 **State:** spec approved 27 Nov 2026 ("go ahead"); building v1.
 
 ## Now
-- WP-02 Session discovery - audited (AUD-02 APPROVE) - owner to test + commit
+- WP-03 Agent graph - audited (AUD-03 + confirmation APPROVE) - owner to test + commit
 
 ## Next
-- WP-03 Agent graph
+- WP-04 Live stream
 
 ## Later
-- WP-03 to fix (AUD-02 Lows): ended sessions show the raw project folder name (full path) instead of the last path part; symlinked <sessionId> folder followed in the idle walk; ended sessions serve their dead pid; scan lock untested
+- Typed prompt quoting a task-notification can mark an agent failed in the owner's own view - source: AUD-03 Low, accepted
 - Connection cap trade-off: 32+ half-open local connections block real requests for up to 10 s - source: AUD-01 confirmation Low
 - Fixture entrypoint/status values are invented - WP-02 must verify against real files - source: AUD-01
 - Other devices (OpenTelemetry collector) - ADR-002
@@ -30,5 +30,6 @@
 - Mac already under memory pressure from idle sessions - monitor adds load - lead - client-gated work, budget checked in WP-07
 
 ## Done
+- 2026-11-27 WP-02 Session discovery - AUD-02 - commit 6122bb2
 - 2026-11-27 WP-01 Skeleton - AUD-01 - commit fa05e08 (repo haier7611/ai-agent-monitoring, private)
 - 2026-11-27 Spec, decision log, WP plan drafted; spec + WP-01..07 approved by owner

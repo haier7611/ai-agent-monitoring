@@ -205,8 +205,43 @@ class EndedWindowTests(unittest.TestCase):
         got = {x.id: x for x in res.sessions}[info["sessionId"]]
         self.assertEqual(got.pid, 0)
         self.assertEqual(s.session_api(got)["pid"], None)
-        self.assertEqual(got.project, info["project"])  # cwd unknown: folder name
+        self.assertEqual(got.project, "ended")  # cwd unknown: last part of the folder name (AUD-02)
+        self.assertNotIn("Users", s.session_api(got)["project"])
         self.assertEqual(got.entrypoint, "unknown")
+
+    def test_ended_session_serves_no_pid(self):
+        """An ended session keeps its sessions/<pid>.json, but the pid may be reused (AUD-02)."""
+        info = self.fx.info["sessions"]["dead"]
+        res = s.scan(self.root, now=mf.DEFAULT_NOW, ps=ps_stub([]))
+        got = {x.id: x for x in res.sessions}[info["sessionId"]]
+        self.assertEqual((got.state, got.pid), ("ended", mf.DEAD_PID))
+        self.assertIsNone(s.session_api(got)["pid"])
+        self.assertEqual(s.session_api(got)["project"], "demo-ended")
+
+    def test_symlinked_session_folder_not_walked(self):
+        """A planted <sessionId> link is not followed by the idle walk (AUD-02)."""
+        info = self.fx.info["sessions"]["small"]
+        sdir = os.path.join(self.root, "projects", info["project"], info["sessionId"])
+        outside = tempfile.mkdtemp(prefix="agentmon-outside-")
+        try:
+            moved = os.path.join(outside, "moved")
+            shutil.move(sdir, moved)
+            os.symlink(moved, sdir)
+            future = mf.DEFAULT_NOW + 100
+            for dirpath, _d, files in os.walk(moved):
+                for f in files:
+                    os.utime(os.path.join(dirpath, f), (future, future))
+            res = s.scan(self.root, now=mf.DEFAULT_NOW, ps=ps_stub([]))
+            got = {x.id: x for x in res.sessions}[info["sessionId"]]
+            self.assertEqual(got.agent_count, 0)
+            self.assertLess(got.idle_since, future)
+        finally:
+            shutil.rmtree(outside, ignore_errors=True)
+
+    def test_folder_tail(self):
+        self.assertEqual(s.folder_tail("-Users-dev-projects-demo-ended"), "ended")
+        self.assertEqual(s.folder_tail(""), "")
+        self.assertEqual(s.folder_tail("---"), "")
 
     def test_transcript_found_when_cwd_does_not_match_folder(self):
         path = os.path.join(self.root, "sessions", "%d.json" % mf.SMALL_PID)

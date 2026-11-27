@@ -19,7 +19,7 @@ class ModelTests(unittest.TestCase):
     def test_agent_fields_and_defaults(self):
         a = m.Agent(id="a1")
         d = a.to_dict()
-        self.assertEqual(list(d), ["id", "parentId", "kind", "name", "type", "model", "status", "phase",
+        self.assertEqual(list(d), ["id", "parentId", "kind", "name", "type", "model", "family", "status", "phase",
                                    "workflowId", "startedAt", "lastActivity", "endedAt", "tokens"])
         self.assertEqual(d["tokens"], {"in": 0, "out": 0, "cacheRead": 0, "cacheWrite": 0})
         self.assertEqual(d["model"], "unknown")
@@ -41,7 +41,16 @@ class ModelTests(unittest.TestCase):
 
     def test_allowed_values(self):
         self.assertEqual(m.SESSION_STATES, ("working", "idle", "ended"))
-        self.assertEqual(m.AGENT_STATUSES, ("working", "quiet", "waiting", "done", "failed", "abandoned"))
+        self.assertEqual(m.AGENT_STATUSES, ("working", "quiet", "waiting", "done", "failed", "abandoned", "idle"))
+        self.assertEqual(m.MODEL_FAMILIES, ("opus", "sonnet", "haiku", "fable", "other", "unknown"))
+
+    def test_model_family(self):
+        for name, fam in (("claude-opus-5-5", "opus"), ("opus", "opus"), ("claude-opus-4-8", "opus"),
+                          ("Sonnet", "sonnet"), ("claude-sonnet-5", "sonnet"), ("haiku", "haiku"),
+                          ("claude-haiku-5-5", "haiku"), ("fable", "fable"), ("claude-fable-5-1", "fable"),
+                          ("claude-lyric-7", "other"), ("gpt-x", "other"), ("unknown", "unknown"),
+                          ("", "unknown"), (None, "unknown")):
+            self.assertEqual(m.model_family(name), fam, name)
         self.assertEqual(m.AGENT_KINDS, ("main", "direct", "workflow", "nested"))
         self.assertEqual(m.EDGE_KINDS, ("started", "message", "handover"))
 

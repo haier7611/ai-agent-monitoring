@@ -26,6 +26,10 @@ serves an allow-listed JSON body with an `ETag` (CRC-32 + length of the body);
 a matching `If-None-Match` gets 304 with no body. The scan modules, `json` and
 `zlib` are imported on the first request only, to keep idle RSS low.
 
+`GET /api/graph?session=<id>` (WP-03) keeps one `SessionGraph` (the last
+session asked for) and refreshes it per request, so only appended bytes are
+read; unknown or malformed ids get 404, failures 500 `graph_failed`.
+
 Fail closed: nothing about the app is revealed before the token check passes.
 Request logs (only with --verbose) hold method, path and status - never the
 query string, the token or the raw request line.
@@ -139,6 +143,8 @@ class MonitorServer(socketserver.ThreadingTCPServer):
         self.other_tools = other_tools   # None = spec 4.3 default list
         self.ps_runner = ps_runner       # None = real `ps` (tests inject a stub)
         self._scan_lock = threading.Lock()
+        self._graph_lock = threading.Lock()
+        self._graph = None               # the one SessionGraph kept for /api/graph
         self.token = token
         self.verbose = verbose
         self.request_deadline = request_deadline
@@ -205,6 +211,35 @@ class MonitorServer(socketserver.ThreadingTCPServer):
             result = sessions.scan(self.claude_dir, **kwargs)
         return json.dumps(sessions.api_payload(result), separators=(",", ":")).encode("utf-8")
 
+    def graph_body(self, session_id, now=None, live=None, busy=None):
+        """Refresh the graph of one session and return its JSON body, or None if unknown.
+
+        One graph is kept (the last session asked for), so repeated requests read
+        only appended bytes; asking for another session drops it.
+        """
+        import json
+
+        from ai_agent_monitoring import graph
+
+        if not graph.safe_id(session_id):
+            return None
+        with self._graph_lock:
+            g = self._graph
+            if g is None or g.session_id != session_id:
+                self._graph = None
+                g = graph.SessionGraph(self.claude_dir, session_id)
+                if not g.locate():
+                    return None
+                self._graph = g
+            g.refresh()
+            if live is None:
+                ps = None
+                if self.ps_runner is not None:
+                    ps = self.ps_runner
+                live, busy = graph.session_state(self.claude_dir, session_id, ps=ps)
+            data = g.to_dict(time.time() if now is None else now, live, busy)
+        return json.dumps(data, separators=(",", ":")).encode("utf-8")
+
     def log(self, text: str) -> None:
         if self.verbose:
             sys.stderr.write("agentmon: %s\n" % text)
@@ -261,7 +296,8 @@ class RequestHandler(socketserver.BaseRequestHandler):
 
         if not host_allowed(headers.get("host"), self.server.port):
             return self._send_json(403, "forbidden", "Access denied.")
-        given = parse_qs(query, keep_blank_values=True).get("t", [None])[0]
+        params = parse_qs(query, keep_blank_values=True)
+        given = params.get("t", [None])[0]
         if given is None:
             values = headers.get("x-token")
             given = values[0] if values and len(values) == 1 else None
@@ -274,6 +310,8 @@ class RequestHandler(socketserver.BaseRequestHandler):
             return self._send(200, self.server.index_bytes(), "text/html; charset=utf-8")
         if path == "/api/sessions":
             return self._sessions(headers)
+        if path == "/api/graph":
+            return self._graph(params, headers)
         return self._send_json(404, "not_found", "Not found.")
 
     def _sessions(self, headers):
@@ -282,6 +320,21 @@ class RequestHandler(socketserver.BaseRequestHandler):
         except Exception as exc:  # never leak details; log the class name only
             self.server.log("scan failed (%s)" % type(exc).__name__)
             return self._send_json(500, "scan_failed", "Could not list sessions.")
+        tag = etag(body)
+        if etag_matches(headers.get("if-none-match"), tag):
+            return self._send(304, b"", None, extra=(("ETag", tag),))
+        return self._send(200, body, "application/json", extra=(("ETag", tag),))
+
+    def _graph(self, params, headers):
+        values = params.get("session", [])
+        session_id = values[0] if len(values) == 1 else None
+        try:
+            body = self.server.graph_body(session_id)
+        except Exception as exc:  # never leak details; log the class name only
+            self.server.log("graph failed (%s)" % type(exc).__name__)
+            return self._send_json(500, "graph_failed", "Could not read the agent graph.")
+        if body is None:
+            return self._send_json(404, "unknown_session", "Unknown session.")
         tag = etag(body)
         if etag_matches(headers.get("if-none-match"), tag):
             return self._send(304, b"", None, extra=(("ETag", tag),))

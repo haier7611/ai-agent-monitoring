@@ -14,9 +14,24 @@ from typing import List, Optional
 ENTRYPOINTS = ("vscode", "cli", "desktop", "unknown")
 SESSION_STATES = ("working", "idle", "ended")
 AGENT_KINDS = ("main", "direct", "workflow", "nested")
-AGENT_STATUSES = ("working", "quiet", "waiting", "done", "failed", "abandoned")
+AGENT_STATUSES = ("working", "quiet", "waiting", "done", "failed", "abandoned", "idle")  # idle: main only
+MODEL_FAMILIES = ("opus", "sonnet", "haiku", "fable", "other", "unknown")
 EDGE_KINDS = ("started", "message", "handover")
 EDGE_SUMMARY_MAX = 120
+
+
+def model_family(model) -> str:
+    """Family of a model id or alias: "claude-opus-4-8" and "opus" both give "opus".
+
+    Empty / "unknown" gives "unknown"; any other name (a future family) "other".
+    """
+    if not isinstance(model, str) or not model or model == "unknown":
+        return "unknown"
+    low = model.lower()
+    for fam in ("opus", "sonnet", "haiku", "fable"):
+        if fam in low:
+            return fam
+    return "other"
 
 
 @dataclass
@@ -83,6 +98,7 @@ class Agent:
     name: str = ""
     type: str = ""
     model: str = "unknown"
+    family: str = "unknown"
     status: str = "working"
     phase: Optional[str] = None
     workflow_id: Optional[str] = None
@@ -99,6 +115,7 @@ class Agent:
             "name": self.name,
             "type": self.type,
             "model": self.model,
+            "family": self.family,
             "status": self.status,
             "phase": self.phase,
             "workflowId": self.workflow_id,
