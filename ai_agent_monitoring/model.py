@@ -12,6 +12,7 @@ from typing import List, Optional
 
 # Allowed values (spec 4.3, 4.4, 5.2, 5.3).
 ENTRYPOINTS = ("vscode", "cli", "desktop", "unknown")
+SESSION_STATES = ("working", "idle", "ended")
 AGENT_KINDS = ("main", "direct", "workflow", "nested")
 AGENT_STATUSES = ("working", "quiet", "waiting", "done", "failed", "abandoned")
 EDGE_KINDS = ("started", "message", "handover")
@@ -35,10 +36,11 @@ class Session:
     cwd: str = ""
     project: str = ""
     entrypoint: str = "unknown"
+    state: str = "ended"
     started_at: Optional[float] = None
     live: bool = False
     idle_since: Optional[float] = None
-    rss_kb: int = 0
+    rss_kb: Optional[int] = None  # None = unknown (ps failed)
     cpu: float = 0.0
     background_tasks: List[BackgroundTask] = field(default_factory=list)
     agent_count: int = 0
@@ -50,6 +52,7 @@ class Session:
             "cwd": self.cwd,
             "project": self.project,
             "entrypoint": self.entrypoint,
+            "state": self.state,
             "startedAt": self.started_at,
             "live": self.live,
             "idleSince": self.idle_since,

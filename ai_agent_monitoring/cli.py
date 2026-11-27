@@ -19,6 +19,9 @@ def _parse_args(argv):
                         help="Claude Code data folder to read (default ~/.claude)")
     parser.add_argument("--verbose", action="store_true",
                         help="log requests to stderr (method, path and status only - never the token)")
+    parser.add_argument("--other-tools", default=None, metavar="NAMES",
+                        help="comma-separated process names shown as other AI tools "
+                             "(default codex,copilot,gemini,aider,cursor-agent; empty for none)")
     args = parser.parse_args(argv)
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
@@ -31,8 +34,17 @@ def main(argv=None) -> int:
 
     from ai_agent_monitoring.server import NoFreePortError, create_server
 
+    other_tools = None
+    if args.other_tools is not None:
+        names = []
+        for part in args.other_tools.split(","):
+            name = part.strip().lower()
+            if name and name not in names:
+                names.append(name[:64])
+        other_tools = tuple(names[:32])
     try:
-        server = create_server(port=args.port, claude_dir=claude_dir, verbose=args.verbose)
+        server = create_server(port=args.port, claude_dir=claude_dir, verbose=args.verbose,
+                               other_tools=other_tools)
     except NoFreePortError as exc:
         sys.stderr.write("agentmon: %s\n" % exc.strerror)
         return 2

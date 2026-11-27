@@ -11,7 +11,7 @@ from ai_agent_monitoring import model as m
 class ModelTests(unittest.TestCase):
     def test_session_fields(self):
         s = m.Session(id="s1", pid=1, background_tasks=[m.BackgroundTask("ping", 9, 60)])
-        self.assertEqual(list(s.to_dict()), ["id", "pid", "cwd", "project", "entrypoint", "startedAt",
+        self.assertEqual(list(s.to_dict()), ["id", "pid", "cwd", "project", "entrypoint", "state", "startedAt",
                                              "live", "idleSince", "rssKB", "cpu", "backgroundTasks",
                                              "agentCount"])
         self.assertEqual(s.to_dict()["backgroundTasks"], [{"name": "ping", "pid": 9, "ageSeconds": 60}])
@@ -40,6 +40,7 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(y.tokens.input, 0)
 
     def test_allowed_values(self):
+        self.assertEqual(m.SESSION_STATES, ("working", "idle", "ended"))
         self.assertEqual(m.AGENT_STATUSES, ("working", "quiet", "waiting", "done", "failed", "abandoned"))
         self.assertEqual(m.AGENT_KINDS, ("main", "direct", "workflow", "nested"))
         self.assertEqual(m.EDGE_KINDS, ("started", "message", "handover"))

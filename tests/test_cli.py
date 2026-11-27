@@ -146,6 +146,33 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("t=", err)
         self.assertNotIn("\x1b", err)  # control characters cannot forge log lines
 
+    def test_sessions_endpoint_with_other_tools_option(self):
+        p = AgentmonProcess("--port", "0", "--other-tools", " Python3 , ,python3,python")
+        try:
+            self.assertIsNotNone(p.port, p.first_line)
+            conn = http.client.HTTPConnection("127.0.0.1", p.port, timeout=10)
+            try:
+                conn.putrequest("GET", "/api/sessions?t=" + p.token, skip_host=True)
+                conn.putheader("Host", "127.0.0.1:%d" % p.port)
+                conn.endheaders()
+                resp = conn.getresponse()
+                status, body = resp.status, resp.read()
+            finally:
+                conn.close()
+        finally:
+            code, _out, err = p.stop()
+        self.assertEqual(status, 200)
+        import json
+        data = json.loads(body.decode("utf-8"))
+        self.assertIs(data["ramKnown"], True)   # real ps ran
+        names = {t["name"] for t in data["otherTools"]}
+        self.assertTrue(names <= {"python3", "python"}, names)
+        # agentmon (or, as the top process of that name, this test runner) is a Python process
+        import os
+        self.assertTrue({os.getpid(), p.proc.pid} & {t["pid"] for t in data["otherTools"]})
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+
     def test_runs_without_pip_install(self):
         # cwd = checkout, no PYTHONPATH, no site-packages copy of the package.
         r = subprocess.run([sys.executable, "-c",

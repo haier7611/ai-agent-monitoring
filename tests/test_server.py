@@ -205,7 +205,7 @@ class LiveServerTests(unittest.TestCase):
         self.assertEqual(status, 403)
 
     def test_unknown_path_404(self):
-        for path in ("/nope", "/api/sessions", "/static/index.html", "/../etc/passwd", "//evil.com/"):
+        for path in ("/nope", "/api/sessions/x", "/api/session", "/static/index.html", "/../etc/passwd", "//evil.com/"):
             status, headers, body = self.request(path=path + "?t=" + self.token)
             self.assertEqual(status, 404, path)
             self.assertSecurityHeaders(headers)
@@ -462,6 +462,112 @@ class PortFallbackTests(unittest.TestCase):
                 server.server_close()
         finally:
             wild.close()
+
+
+class SessionsEndpointTests(unittest.TestCase):
+    """GET /api/sessions on a fixture with a stubbed `ps` (WP-02)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from ai_agent_monitoring import procs
+        cls.fx = support.FixtureDir(now=time.time(), huge_line_bytes=1024)
+        text = "  1  0 9000 0.0 01:00:00 /sbin/launchd\n%6d  1 300000 1.0 03:00:00 claude\n" % 41001
+        cls.ps_calls = 0
+
+        def fake_ps():
+            cls.ps_calls += 1
+            if cls.fail:
+                raise RuntimeError("boom /secret/path")
+            return procs.parse_ps(text)
+        cls.fail = False
+        cls.server = srv.create_server(port=0, claude_dir=cls.fx.root, ps_runner=fake_ps,
+                                       other_tools=("zzz-none",))
+        cls.port, cls.token = cls.server.port, cls.server.token
+        cls.thread = threading.Thread(target=cls.server.serve_forever, kwargs={"poll_interval": 0.05})
+        cls.thread.daemon = True
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(5)
+        cls.fx.remove()
+
+    def get(self, path="/api/sessions", token=True, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.putrequest("GET", path + ("?t=" + self.token if token else ""), skip_host=True,
+                            skip_accept_encoding=True)
+            conn.putheader("Host", "127.0.0.1:%d" % self.port)
+            for k, v in (headers or {}).items():
+                conn.putheader(k, v)
+            conn.endheaders()
+            resp = conn.getresponse()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+        finally:
+            conn.close()
+
+    def test_allow_listed_json(self):
+        status, headers, body = self.get()
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-type"], "application/json")
+        self.assertEqual(headers["cache-control"], "no-store")
+        data = json.loads(body.decode("utf-8"))
+        self.assertEqual(list(data), ["sessions", "otherTools", "ramKnown"])
+        self.assertEqual(len(data["sessions"]), 3)
+        self.assertEqual(data["otherTools"], [])
+        live = [x for x in data["sessions"] if x["live"]]
+        self.assertEqual([(x["pid"], x["rssKB"], x["entrypoint"]) for x in live], [(41001, 300000, "vscode")])
+        for item in data["sessions"]:
+            self.assertEqual(sorted(item), sorted(["id", "pid", "project", "entrypoint", "state", "live",
+                                                   "startedAt", "idleSince", "rssKB", "agentCount",
+                                                   "backgroundTasks"]))
+        self.assertNotIn(b"/Users/dev", body)
+
+    def test_etag_and_304(self):
+        status, headers, body = self.get()
+        tag = headers["etag"]
+        self.assertEqual(tag, srv.etag(body))
+        self.assertTrue(tag.startswith('"') and tag.endswith('"'))
+        for value in (tag, "W/" + tag, '"other", ' + tag, "*"):
+            status, h2, b2 = self.get(headers={"If-None-Match": value})
+            self.assertEqual(status, 304, value)
+            self.assertEqual(b2, b"")
+            self.assertEqual(h2["etag"], tag)
+            self.assertNotIn("content-type", h2)
+            self.assertEqual(h2["content-security-policy"], "default-src 'self'")
+        status, _, b3 = self.get(headers={"If-None-Match": '"stale-0"'})
+        self.assertEqual(status, 200)
+        self.assertEqual(b3, body)
+
+    def test_each_request_scans_again(self):
+        before = self.ps_calls
+        self.get()
+        self.get(headers={"If-None-Match": "*"})
+        self.assertEqual(self.ps_calls, before + 2)
+
+    def test_403_without_token(self):
+        status, _, body = self.get(token=False)
+        self.assertEqual(status, 403)
+        self.assertNotIn(b"sessions", body)
+
+    def test_scan_error_is_500_without_details(self):
+        type(self).fail = True
+        try:
+            status, _, body = self.get()
+        finally:
+            type(self).fail = False
+        self.assertEqual(status, 500)
+        self.assertEqual(json.loads(body.decode())["error"], "scan_failed")
+        self.assertNotIn(b"secret", body)
+
+    def test_etag_helpers(self):
+        self.assertEqual(srv.etag(b""), '"00000000-0"')
+        self.assertNotEqual(srv.etag(b"a"), srv.etag(b"b"))
+        self.assertFalse(srv.etag_matches(None, '"x"'))
+        self.assertFalse(srv.etag_matches(['"y"'], '"x"'))
+        self.assertTrue(srv.etag_matches(['"y"', 'W/"x"'], '"x"'))
 
 
 if __name__ == "__main__":

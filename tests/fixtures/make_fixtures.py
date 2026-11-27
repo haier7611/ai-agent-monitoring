@@ -5,7 +5,7 @@ files (see FORMATS.md for the shapes and the Claude Code version mirrored).
 The same `now` gives the same bytes and the same mtimes every time.
 
 Usage:
-    python3 tests/fixtures/make_fixtures.py OUTDIR [--now EPOCH_SECONDS]
+    python3 tests/fixtures/make_fixtures.py OUTDIR [--now EPOCH_SECONDS] [--sessions N]
 
 or from tests:
     from fixtures.make_fixtures import build
@@ -29,6 +29,7 @@ SOCK_CANARY = b"CANARY-SOCK-DO-NOT-READ-91c2"
 
 MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1")
 SMALL_PID, LARGE_PID, DEAD_PID = 41001, 41002, 41003
+EXTRA_PID_BASE = 42000
 
 
 class _Ids:
@@ -207,9 +208,9 @@ def _session_json(pid, session_id, cwd, started_ms, entrypoint, name, status) ->
         "pid": pid, "sessionId": session_id, "cwd": cwd, "startedAt": started_ms,
         "procStart": "Sun Nov  1 00:00:00 2026", "version": CLAUDE_CODE_VERSION,
         "peerProtocol": 1, "peerFeatures": ["messaging"], "kind": "interactive",
-        "entrypoint": entrypoint, "pidDomain": "local", "asksForConvertedSkills": False,
+        "entrypoint": entrypoint, "pidDomain": "darwin", "asksForConvertedSkills": False,
         "messagingSocketPath": "/synthetic/run/claude/messagingSock", "name": name,
-        "nameSource": "auto", "nameSince": started_ms, "updatedAt": started_ms + 60000,
+        "nameSource": "derived", "nameSince": started_ms, "updatedAt": started_ms + 60000,
         "status": status, "statusUpdatedAt": started_ms + 60000,
     }
 
@@ -350,8 +351,42 @@ def _write_session(w, ids, now, pid, slug, entrypoint, status, direct, workflows
     return summary
 
 
-def build(root: str, now: float = DEFAULT_NOW, huge_line_bytes: int = 3 * 1024 * 1024) -> dict:
-    """Write the fixture tree into `root` (created if needed). Returns a description."""
+def _write_extra(w, ids, now, index, transcript_bytes):
+    """A light extra session: sessions json, transcript (optionally a large sparse
+    file - only its size matters, it is never read by discovery), 3 agent metas."""
+    pid = EXTRA_PID_BASE + index
+    slug = "demo-extra-%02d" % index
+    session_id = ids.uuid()
+    cwd = "/Users/dev/projects/" + slug
+    project = "-Users-dev-projects-" + slug
+    started = now - 2 * 3600
+    w.write("sessions/%d.json" % pid,
+            json.dumps(_session_json(pid, session_id, cwd, int(started * 1000), "claude-vscode",
+                                     "demo " + slug, "idle"), indent=2), now - 60)
+    w.write("sessions/%d.key" % pid, KEY_CANARY, now - 60)
+    base = "projects/%s/%s" % (project, session_id)
+    for _ in range(3):
+        agent_id = ids.agent()
+        w.write("%s/subagents/agent-%s.meta.json" % (base, agent_id),
+                json.dumps(_meta(ids.tool_use(), "Extra task", model="claude-haiku-5-5", finished=True)),
+                now - 600 - index)
+    path = w.write("projects/%s/%s.jsonl" % (project, session_id),
+                   _line(_user_text(ids, session_id, cwd, started, "Synthetic opening prompt.")),
+                   now - 300 - index)
+    if transcript_bytes:
+        os.truncate(path, transcript_bytes)  # sparse: no disk blocks, no read needed
+    return {"pid": pid, "sessionId": session_id, "project": project, "cwd": cwd,
+            "agents": {}, "workflows": {}}
+
+
+def build(root: str, now: float = DEFAULT_NOW, huge_line_bytes: int = 3 * 1024 * 1024,
+          extra_sessions: int = 0, extra_transcript_bytes: int = 0) -> dict:
+    """Write the fixture tree into `root` (created if needed). Returns a description.
+
+    `extra_sessions` adds that many light sessions (pids 42000+) after the three
+    standard ones, so the standard ones keep the same bytes; each extra transcript
+    can be a sparse file of `extra_transcript_bytes` (scale tests).
+    """
     os.makedirs(root, exist_ok=True)
     ids = _Ids(SEED)
     w = _Writer(root)
@@ -387,6 +422,9 @@ def build(root: str, now: float = DEFAULT_NOW, huge_line_bytes: int = 3 * 1024 *
         direct=[{"state": "working", "model": "claude-sonnet-5-5", "finished": False}],
         workflows=[], mtime_main=now - 3 * 3600, truncated_tail=True)
 
+    for i in range(extra_sessions):
+        info["sessions"]["extra%02d" % i] = _write_extra(w, ids, now, i, extra_transcript_bytes)
+
     w.write("sessions/messagingSock", SOCK_CANARY, now - 60)
     w.finish()
     return info
@@ -398,9 +436,17 @@ def main(argv=None) -> int:
         sys.stdout.write(__doc__)
         return 0 if argv else 2
     now = DEFAULT_NOW
-    if len(argv) >= 3 and argv[1] == "--now":
-        now = float(argv[2])
-    info = build(argv[0], now=now)
+    extra = 0
+    rest = argv[1:]
+    while len(rest) >= 2:
+        if rest[0] == "--now":
+            now = float(rest[1])
+        elif rest[0] == "--sessions":
+            extra = int(rest[1])
+        else:
+            break
+        rest = rest[2:]
+    info = build(argv[0], now=now, extra_sessions=extra)
     counts = {k: len(v["agents"]) for k, v in info["sessions"].items()}
     sys.stdout.write("Fixtures written to %s (agents per session: %s)\n" % (argv[0], counts))
     return 0

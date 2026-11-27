@@ -4,7 +4,9 @@
 
 - **Mirrored from:** Claude Code **2.1.312** (`claude --version`, 27 Nov 2026).
 - **How:** throwaway scripts printed key names, value types, line `type` values and character classes of file names only - never values or text. `sessions/*.key` and `messagingSock` were never opened.
-- **Not verified (invented values):** `entrypoint`, `kind`, `status`, `nameSource`, `pidDomain` values; how a failed workflow agent shows in a journal; how the main transcript refers to a workflow run.
+- **Verified 27 Nov 2026 (WP-02)**, 14 real `sessions/*.json` files, distinct values only: `entrypoint` = `claude-vscode` (14; the same single value in transcript lines); `kind` = `interactive`; `status` = `busy` / `idle`; `nameSource` = `derived` / `user` / `auto`; `pidDomain` = `darwin`; `peerProtocol` = 1. All 19 keys present in every file with the types listed below; `pid` always equals the file name; `startedAt` is within 60 s of the process start time from `ps`; `updatedAt` is close to the file mtime. The live process `comm` is an absolute path with basename `claude` (parent: VS Code's `Code Helper (Plugin)`); tool calls run as a direct child shell (`zsh`) of it.
+- **Folder rule:** `projects/<folder>` = cwd with every non-alphanumeric character as `-` matched the folder and the transcript for 14 of 14 sessions (so did the plain `/` -> `-` rule; the real cwds hold only letters, digits, `/` and `-`, so the two rules cannot be told apart on this machine - the code uses the non-alphanumeric rule and falls back to searching `projects/*/<sessionId>.jsonl`).
+- **Not verified (invented values):** `cli` and `claude-desktop` entrypoint values (fixtures use `cli` for two sessions to test the mapping); how a failed workflow agent shows in a journal; how the main transcript refers to a workflow run.
 
 ## File names
 
@@ -50,8 +52,9 @@ JavaScript with `const meta = { name: '...', description: '...', phases: [ { tit
 
 | Session | pid | Agents | Notes |
 |---|---|---|---|
-| small (`demo-small`) | 41001 | 3 direct | done / working with no meta `model` / quiet with no `finished`; one SendMessage |
-| large (`demo-large`) | 41002 | 300 | 20 direct (4 failed via `is_error`), 1 nested (spawnDepth 2), workflows of 200, 69 and 10 started agents; 3 launched-not-started; 2 multi-MB result lines |
+| small (`demo-small`) | 41001 | 3 direct | entrypoint `claude-vscode`, status `busy`; done / working with no meta `model` / quiet with no `finished`; one SendMessage |
+| large (`demo-large`) | 41002 | 300 | entrypoint `cli` (unverified value), status `busy`; 20 direct (4 failed via `is_error`), 1 nested (spawnDepth 2), workflows of 200, 69 and 10 started agents; 3 launched-not-started; 2 multi-MB result lines |
 | dead (`demo-ended`) | 41003 | 1 | transcript 3 h old, last line truncated mid-JSON |
+| extra (`demo-extra-NN`, optional) | 42000+ | 3 each | `build(extra_sessions=N, extra_transcript_bytes=B)` / `--sessions N`: light sessions, entrypoint `claude-vscode`, status `idle`; transcript can be a sparse file of B bytes (scale tests; never read) |
 
 Deterministic: same `now` (default 2026-11-01T00:00:00Z) gives the same bytes and mtimes; tests may pass `now=time.time()` to get "recent" activity. Liveness of the pids is for each test to decide, not the real process table.

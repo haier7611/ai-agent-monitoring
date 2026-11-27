@@ -20,6 +20,12 @@ Order of checks for every request, whatever the method:
 4. Method must be GET -> else 405.
 5. Path must be known -> else 404.
 
+`GET /api/sessions` (WP-02) runs one discovery scan per request (scans are
+serialised by a lock so parallel requests never start parallel `ps` runs) and
+serves an allow-listed JSON body with an `ETag` (CRC-32 + length of the body);
+a matching `If-None-Match` gets 304 with no body. The scan modules, `json` and
+`zlib` are imported on the first request only, to keep idle RSS low.
+
 Fail closed: nothing about the app is revealed before the token check passes.
 Request logs (only with --verbose) hold method, path and status - never the
 query string, the token or the raw request line.
@@ -67,6 +73,7 @@ SECURITY_HEADERS = (
 
 REASONS = {
     200: "OK",
+    304: "Not Modified",
     400: "Bad Request",
     403: "Forbidden",
     404: "Not Found",
@@ -127,8 +134,11 @@ class MonitorServer(socketserver.ThreadingTCPServer):
 
     def __init__(self, port: int, claude_dir: str, token: str, verbose: bool = False,
                  request_deadline: float = REQUEST_DEADLINE,
-                 max_connections: int = MAX_CONNECTIONS):
+                 max_connections: int = MAX_CONNECTIONS, other_tools=None, ps_runner=None):
         self.claude_dir = claude_dir
+        self.other_tools = other_tools   # None = spec 4.3 default list
+        self.ps_runner = ps_runner       # None = real `ps` (tests inject a stub)
+        self._scan_lock = threading.Lock()
         self.token = token
         self.verbose = verbose
         self.request_deadline = request_deadline
@@ -180,6 +190,21 @@ class MonitorServer(socketserver.ThreadingTCPServer):
                 self._index_bytes = fh.read()
         return self._index_bytes
 
+    def sessions_body(self) -> bytes:
+        """Run one discovery scan and return the allow-listed JSON body."""
+        import json
+
+        from ai_agent_monitoring import sessions
+
+        kwargs = {}
+        if self.other_tools is not None:
+            kwargs["other_tools"] = self.other_tools
+        if self.ps_runner is not None:
+            kwargs["ps"] = self.ps_runner
+        with self._scan_lock:
+            result = sessions.scan(self.claude_dir, **kwargs)
+        return json.dumps(sessions.api_payload(result), separators=(",", ":")).encode("utf-8")
+
     def log(self, text: str) -> None:
         if self.verbose:
             sys.stderr.write("agentmon: %s\n" % text)
@@ -194,14 +219,16 @@ class MonitorServer(socketserver.ThreadingTCPServer):
 def create_server(port: int = DEFAULT_PORT, claude_dir: str = "", token: str = "",
                   verbose: bool = False, tries: int = PORT_TRIES,
                   request_deadline: float = REQUEST_DEADLINE,
-                  max_connections: int = MAX_CONNECTIONS) -> MonitorServer:
+                  max_connections: int = MAX_CONNECTIONS, other_tools=None,
+                  ps_runner=None) -> MonitorServer:
     """Bind 127.0.0.1 on `port`, or the next free one, trying `tries` ports in all.
 
     Port 0 asks the OS for any free port. `request_deadline` and
     `max_connections` are injectable for tests; production uses the defaults.
     """
     token = token or new_token()
-    opts = dict(verbose=verbose, request_deadline=request_deadline, max_connections=max_connections)
+    opts = dict(verbose=verbose, request_deadline=request_deadline, max_connections=max_connections,
+                other_tools=other_tools, ps_runner=ps_runner)
     if port == 0:
         return MonitorServer(0, claude_dir, token, **opts)
     last_port = min(port + tries, 65536) - 1
@@ -245,7 +272,20 @@ class RequestHandler(socketserver.BaseRequestHandler):
                                    extra=(("Allow", "GET"),))
         if path == "/":
             return self._send(200, self.server.index_bytes(), "text/html; charset=utf-8")
+        if path == "/api/sessions":
+            return self._sessions(headers)
         return self._send_json(404, "not_found", "Not found.")
+
+    def _sessions(self, headers):
+        try:
+            body = self.server.sessions_body()
+        except Exception as exc:  # never leak details; log the class name only
+            self.server.log("scan failed (%s)" % type(exc).__name__)
+            return self._send_json(500, "scan_failed", "Could not list sessions.")
+        tag = etag(body)
+        if etag_matches(headers.get("if-none-match"), tag):
+            return self._send(304, b"", None, extra=(("ETag", tag),))
+        return self._send(200, body, "application/json", extra=(("ETag", tag),))
 
     # --- parsing -----------------------------------------------------------
 
@@ -316,10 +356,10 @@ class RequestHandler(socketserver.BaseRequestHandler):
             "HTTP/1.1 %d %s" % (code, REASONS.get(code, "Error")),
             "Date: %s" % http_date(),
             "Server: agentmon",
-            "Content-Type: %s" % content_type,
-            "Content-Length: %d" % len(body),
             "Connection: close",
         ]
+        if code != 304:
+            lines[3:3] = ["Content-Type: %s" % content_type, "Content-Length: %d" % len(body)]
         lines.extend("%s: %s" % pair for pair in SECURITY_HEADERS)
         lines.extend("%s: %s" % pair for pair in extra)
         head = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
@@ -335,6 +375,25 @@ class RequestHandler(socketserver.BaseRequestHandler):
     def _send_json(self, code: int, error: str, message: str, extra=()):
         body = ('{"error": "%s", "message": "%s"}' % (error, message)).encode("utf-8")
         self._send(code, body, "application/json", extra)
+
+
+def etag(body: bytes) -> str:
+    """Strong validator for a response body: CRC-32 and length (no hashlib/OpenSSL)."""
+    import zlib
+
+    return '"%08x-%x"' % (zlib.crc32(body) & 0xFFFFFFFF, len(body))
+
+
+def etag_matches(values, tag: str) -> bool:
+    """True if any If-None-Match header lists `tag` (weak or strong form) or `*`."""
+    for value in values or ():
+        for item in value.split(","):
+            item = item.strip()
+            if item.startswith("W/"):
+                item = item[2:]
+            if item == "*" or item == tag:
+                return True
+    return False
 
 
 def _head_end(buf: bytes) -> int:

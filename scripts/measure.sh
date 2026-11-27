@@ -6,6 +6,8 @@
 #
 # Starts agentmon on a fresh fixture folder, waits for it to settle, samples RSS
 # five times and compares the median with the spec 7 idle budget (12 MB). Then
+# times one GET /api/sessions scan of the 300-agent fixture plus 30 extra sessions
+# (scripts/scan_rss.py) and compares the RSS after it with the 25 MB limit. Then
 # floods it with 2000 half-finished connections (scripts/flood_rss.py) and
 # compares the peak with the 25 MB steady limit.
 # ADR-010: limits are enforced only on /usr/bin/python3; any other interpreter
@@ -37,7 +39,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 cd "$REPO"
-"$PYTHON" tests/fixtures/make_fixtures.py "$TMP/claude" >/dev/null
+# Recent mtimes so every fixture session is listed (ended within 24 h); 3 + 30 sessions.
+"$PYTHON" tests/fixtures/make_fixtures.py "$TMP/claude" --now "$(date +%s)" --sessions 30 >/dev/null
 
 "$PYTHON" -m ai_agent_monitoring --port 0 --claude-dir "$TMP/claude" >"$TMP/out" 2>"$TMP/err" &
 PID=$!
@@ -73,6 +76,8 @@ fi
 version="$("$PYTHON" -c 'import sys; print(sys.version.split()[0])')"
 mb() { awk -v k="$1" 'BEGIN { printf "%.1f", k / 1024 }'; }
 
+read -r scan_ms scan_kb scan_count < <("$PYTHON" scripts/scan_rss.py "$TMP/out" "$PID")
+
 port="$(sed -n 's#.*http://127\.0\.0\.1:\([0-9]*\)/.*#\1#p' "$TMP/out")"
 flood_kb="$("$PYTHON" scripts/flood_rss.py "$port" "$PID" "$FLOOD_CONNECTIONS")"
 sleep 1
@@ -86,11 +91,13 @@ if [[ "$PYTHON" != "/usr/bin/python3" ]]; then
 fi
 
 echo "Python $version ($PYTHON) - idle RSS median $(mb "$median_kb") MB (min $(mb "$min_kb"), max $(mb "$max_kb"), $SAMPLES samples)$footprint_text; budget 12 MB$note"
+echo "Python $version - one /api/sessions scan ($scan_count sessions, 300-agent fixture + 30): ${scan_ms} ms, RSS after $(mb "$scan_kb") MB; limit 25 MB$note"
 echo "Python $version - flood of $FLOOD_CONNECTIONS connections: peak RSS $(mb "$flood_kb") MB; limit 25 MB$note"
 
 status=0
 if (( enforce )); then
   if (( median_kb > BUDGET_KB )); then echo "OVER BUDGET (idle)" >&2; status=1; fi
+  if (( scan_kb > FLOOD_BUDGET_KB )); then echo "OVER BUDGET (scan)" >&2; status=1; fi
   if (( flood_kb > FLOOD_BUDGET_KB )); then echo "OVER BUDGET (flood)" >&2; status=1; fi
 fi
 exit "$status"

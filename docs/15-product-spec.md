@@ -44,13 +44,18 @@ There are no accounts. Access is: bound to `127.0.0.1` + correct `Host` header +
 
 ### 4.3 Session list (left)
 - One card per Claude Code session on this Mac: project name (last path part of cwd), entrypoint (VS Code / CLI / desktop / unknown), state (working / idle / ended), idle time, RAM, agent count, background tasks.
-- **Live** = the pid in `~/.claude/sessions/<pid>.json` exists and is a Claude process. **Ended** = transcript changed in the last 24 h but no live process; shown dimmed below live ones.
-- **Idle time** = now minus the newest mtime of the session's transcript and its subagent/workflow files.
-- **RAM** = RSS of the session process plus all its descendants, from one `ps` snapshot.
-- **Background tasks** = long-running descendants that are not MCP servers or the shell running the current tool, e.g. `ping`, `sleep` loops, dev servers (name + age). Shown as a count; the card expands to list them.
+- **Live** = `~/.claude/sessions/<pid>.json` is valid (object; `pid` an integer equal to the file name; `sessionId` of letters, digits, `-`, `_`, at most 64 characters; file at most 64 KB), its pid is in the `ps` snapshot, the process name (basename of `comm`, lower case) starts with `claude` or is `node`, and the process started no more than 120 s after the file's `startedAt` (otherwise the pid was reused). Malformed files are skipped. If `ps` fails or times out (5 s), liveness falls back to "the pid exists" (`kill(pid, 0)`) and RAM is unknown.
+- **Ended** = not live, and the transcript `projects/*/<sessionId>.jsonl` changed in the last 24 h; shown dimmed below live ones. An ended session with no `sessions/<pid>.json` left shows no pid, entrypoint "unknown", and the project folder name when no other session file gives its cwd.
+- **Transcript** = `projects/<folder>/<sessionId>.jsonl`, where folder = cwd with every character that is not an ASCII letter or digit replaced by `-`; if not there, any `projects/*/<sessionId>.jsonl` (newest). Found by `os.scandir` + `stat` only; never opened by discovery.
+- **State**: ended if not live; else working if the session file's `status` is `busy`, idle if it is `idle`; with no `status`, working if there was activity in the last 2 min, else idle.
+- **Entrypoint**: `entrypoint` field of the session file: `claude-vscode` (or any value containing `vscode`) = VS Code; `cli` = CLI; `claude-desktop` (or any value containing `desktop`) = desktop; anything else or missing = unknown. Only `claude-vscode` has been seen in real files so far (tests/fixtures/FORMATS.md).
+- **Idle time** = now minus the newest mtime of the session's transcript and its `<sessionId>/` folder (bounded walk: 4 levels, 20 000 entries, `stat` only).
+- **Agent count** = number of `subagents/agent-*.meta.json` and `subagents/workflows/<runId>/agent-*.meta.json` file names (counted, not read).
+- **RAM** = RSS of the session process plus all its descendants, from one `ps` snapshot (`/bin/ps -axo pid=,ppid=,rss=,%cpu=,etime=,comm=`, argv list, no shell, 5 s timeout).
+- **Background tasks** = long-running descendants that are not MCP servers or the shell running the current tool (name, pid, age). Exact rule: direct children of the session process that are not shells (`sh`, `bash`, `zsh`, `dash`, `fish`, `ksh`, `tcsh`, `csh`) are MCP servers or helpers and are never tasks, nor anything below them. A direct child shell older than 10 min (longer than a foreground Bash tool call may run) is one task, named after its oldest non-shell descendant (e.g. `sleep`, `npm`), else after the shell. Inside a younger shell, any `sleep`, `ping`, `tail`, `watch` or `caffeinate` at least 60 s old is a task. At most 50 per session, oldest first. Processes that detached from the session (re-parented to launchd) are not seen. Shown as a count; the card expands to list them.
 - Sessions idle over 1 h that still hold RAM are flagged; the column header shows "Idle over 1 h: N holding X MB".
 - Sort: recent (default) or RAM. Filter: all / idle over 1 h.
-- **Other AI tools**: processes matching a configurable name list (default: `codex`, `copilot`, `gemini`, `aider`, `cursor-agent`) appear as simple cards (name, pid, RAM, CPU, age) with no agent map. No log reading for them in v1.
+- **Other AI tools**: processes whose name (basename of `comm`, lower case, exact match) is in a configurable list (`--other-tools a,b,c`; empty for none; default: `codex`, `copilot`, `gemini`, `aider`, `cursor-agent`) appear as simple cards (name, pid, RAM = process + descendants, CPU, age) with no agent map. Processes inside a live Claude session's tree are not listed, and a match whose parent has the same name is folded into its parent. No log reading for them in v1.
 - Read-only: shows the pid so the user can close a session themselves. No kill button.
 - Empty state: "No Claude Code sessions found in ~/.claude/sessions".
 
@@ -78,7 +83,7 @@ There are no accounts. Access is: bound to `127.0.0.1` + correct `Host` header +
 |---|---|
 | `GET /` | The single page (static HTML/CSS/JS from the package, no CDN, no external fonts) |
 | `GET /api/stream?session=<id>` | SSE: `snapshot` event, then `delta` events (sessions every 5 s; graph of the watched session every 1 s when changed); `: hb` heartbeat every 25 s; honours `Last-Event-ID` by resending a snapshot |
-| `GET /api/sessions` | Session list JSON (fallback for clients without SSE; supports `ETag`/304) |
+| `GET /api/sessions` | Session list JSON (fallback for clients without SSE): `{"sessions": [{id, pid, project, entrypoint, state, live, startedAt, idleSince, rssKB, agentCount, backgroundTasks: [{name, pid, ageSeconds}]}], "otherTools": [{name, pid, rssKB, cpu, ageSeconds}], "ramKnown": bool}` - allow-list, `cwd` is not served; `pid`/`rssKB` null when unknown; times are epoch seconds. One scan per request. `ETag` = CRC-32 and length of the body; matching `If-None-Match` (strong, `W/` or `*`) gives 304 with no body. A scan failure gives 500 `scan_failed` with no details |
 | `GET /api/graph?session=<id>` | Agent graph JSON for one session (fallback; `ETag`/304) |
 | `GET /api/agent?session=<id>&agent=<id>` | Detail for one agent, read on demand |
 | anything else | Checks run in this order: Host, token, method, path. Wrong Host or token 403 (also for non-GET); methods other than GET 405; unknown path 404. At most 32 concurrent connections; a request must arrive in full within 10 s or the connection is closed |
@@ -96,10 +101,10 @@ Errors return `{"error": "<code>", "message": "<plain words>"}`. The page shows 
 | `.../<sessionId>/subagents/agent-<id>.jsonl` | Agent activity; assistant lines carry `message.usage` and `message.model` |
 | `.../<sessionId>/subagents/workflows/wf_*/journal.jsonl` | Workflow events: `launched`, `started` (agentId, label, phase, key), `result` (agentId, result) |
 | `.../<sessionId>/workflows/scripts/<name>-<runId>.js` | Workflow name and declared phase order (`meta.phases` titles only) |
-| `ps -axo pid,ppid,rss,%cpu,etime,comm` | RAM, CPU, process tree, background tasks, other AI tools |
+| `/bin/ps -axo pid=,ppid=,rss=,%cpu=,etime=,comm=` | RAM, CPU, process tree, background tasks, other AI tools |
 
 ### 5.2 Model (in memory only)
-- **Session**: id, pid, cwd, project, entrypoint, startedAt, live, idleSince, rssKB, cpu, backgroundTasks[], agentCount.
+- **Session**: id, pid, cwd, project, entrypoint, state (working / idle / ended), startedAt, live, idleSince, rssKB (null = unknown), cpu, backgroundTasks[], agentCount.
 - **Agent**: id, parentId, kind (main / direct / workflow / nested), name, type, model, status, phase, workflowId, startedAt, lastActivity, endedAt, tokens{in,out,cacheRead,cacheWrite}.
 - **Workflow**: id (runId), name, phases[] (ordered), agentIds[], done/total.
 - **Edge**: from, to, kind (started / message / handover), count, summary (message summary line, max 120 chars).
@@ -128,6 +133,7 @@ Errors return `{"error": "<code>", "message": "<plain words>"}`. The page shows 
 - **Runtime**: Python 3.9+ standard library only (no third-party packages), so it runs on the Python macOS already has (ADR-006). macOS first; Linux should work but is not tested in v1.
 - **Resource budget** (backend RSS, measured by `scripts/measure.sh`, published in the README):
   - idle, no client connected: <= 12 MB, ~0% CPU
+  - idle again after a client has connected and left: <= 16 MB (scan modules stay loaded; measured about 14 MB in AUD-02)
   - one client, watched session with 300 agents: <= 25 MB steady, < 2% CPU average
   - first open of a 300-agent session: <= 45 MB peak, back under 25 MB within 30 s
   - Limits apply on the macOS system Python (`/usr/bin/python3`, 3.9). Newer Pythons use more memory for the interpreter alone (3.14 measured 10-14 MB idle); their figures are measured and published in the README but do not fail the budget (ADR-010).
