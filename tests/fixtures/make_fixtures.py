@@ -261,14 +261,14 @@ def _meta(tool_use_id=None, description="", agent_type="general-purpose", model=
     return m
 
 
-def _session_json(pid, session_id, cwd, started_ms, entrypoint, name, status) -> dict:
+def _session_json(pid, session_id, cwd, started_ms, entrypoint, name, status, name_source="derived") -> dict:
     return {
         "pid": pid, "sessionId": session_id, "cwd": cwd, "startedAt": started_ms,
         "procStart": "Sun Nov  1 00:00:00 2026", "version": CLAUDE_CODE_VERSION,
         "peerProtocol": 1, "peerFeatures": ["messaging"], "kind": "interactive",
         "entrypoint": entrypoint, "pidDomain": "darwin", "asksForConvertedSkills": False,
         "messagingSocketPath": "/synthetic/run/claude/messagingSock", "name": name,
-        "nameSource": "derived", "nameSince": started_ms, "updatedAt": started_ms + 60000,
+        "nameSource": name_source, "nameSince": started_ms, "updatedAt": started_ms + 60000,
         "status": status, "statusUpdatedAt": started_ms + 60000,
     }
 
@@ -287,7 +287,8 @@ def _noise(ids, session_id, cwd, t) -> list:
 
 
 def _write_session(w, ids, now, pid, slug, entrypoint, status, direct, workflows, mtime_main,
-                   truncated_tail=False, nested_parent_index=None, huge_line_bytes=0):
+                   truncated_tail=False, nested_parent_index=None, huge_line_bytes=0, titles=(),
+                   name=None, name_source="derived"):
     """Write one session. `direct` = list of dicts (state, model, meta_model, finished).
     `workflows` = list of (name, phases, agents_per_phase, done_phases, running_in_last).
     Returns a summary dict."""
@@ -296,9 +297,11 @@ def _write_session(w, ids, now, pid, slug, entrypoint, status, direct, workflows
     project = "-Users-dev-projects-" + slug
     started = now - 3 * 3600
     base = "projects/%s/%s" % (project, session_id)
+    # "derived" names are placeholders "<folder>-<hex>" in real files (WP-11)
     w.write("sessions/%d.json" % pid,
             json.dumps(_session_json(pid, session_id, cwd, int(started * 1000), entrypoint,
-                                     "demo " + slug, status), indent=2), now - 60)
+                                     name or (slug + "-" + session_id[:4]), status, name_source),
+                       indent=2), now - 60)
     w.write("sessions/%d.key" % pid, KEY_CANARY, now - 60)
 
     main = _noise(ids, session_id, cwd, started)
@@ -422,6 +425,9 @@ def _write_session(w, ids, now, pid, slug, entrypoint, status, direct, workflows
         t = wf_t + 10
 
     main.append({"type": "tools-used", "tools": ["Agent", "Bash"], "sessionId": session_id})
+    for kind, value in titles:   # title lines near the end (WP-11), latest wins
+        key = "customTitle" if kind == "custom-title" else "aiTitle"
+        main.append({"type": kind, key: value, "sessionId": session_id})
     text = "".join(_line(x) for x in main)
     if truncated_tail:
         text += _line(_assistant(ids, session_id, cwd, "claude-opus-5-5", t, []))[:57]
@@ -440,7 +446,7 @@ def _write_extra(w, ids, now, index, transcript_bytes):
     started = now - 2 * 3600
     w.write("sessions/%d.json" % pid,
             json.dumps(_session_json(pid, session_id, cwd, int(started * 1000), "claude-vscode",
-                                     "demo " + slug, "idle"), indent=2), now - 60)
+                                     slug + "-" + session_id[:4], "idle"), indent=2), now - 60)
     w.write("sessions/%d.key" % pid, KEY_CANARY, now - 60)
     base = "projects/%s/%s" % (project, session_id)
     for _ in range(3):
@@ -479,7 +485,9 @@ def build(root: str, now: float = DEFAULT_NOW, huge_line_bytes: int = 3 * 1024 *
              "send_main": True},
             {"state": "quiet", "model": "claude-opus-5-5", "finished": None},       # no "finished"
         ],
-        workflows=[], mtime_main=now - 30)
+        workflows=[], mtime_main=now - 30,
+        titles=[("ai-title", "Synthetic small title"), ("custom-title", "Synthetic renamed session"),
+                ("ai-title", "Synthetic later title")])
 
     direct = []
     for i in range(20):
@@ -495,7 +503,8 @@ def build(root: str, now: float = DEFAULT_NOW, huge_line_bytes: int = 3 * 1024 *
             ("docs-refresh", ("Draft", "Check", "Publish"), (30, 30, 9), 3, 0),
             ("quick-check", ("Probe", "Confirm", "Wrap"), (6, 1, 3), 1, 2),
         ],
-        mtime_main=now - 20, nested_parent_index=0, huge_line_bytes=huge_line_bytes)
+        mtime_main=now - 20, nested_parent_index=0, huge_line_bytes=huge_line_bytes,
+        titles=[("ai-title", "Synthetic large title")], name="demo demo-large", name_source="auto")
 
     info["sessions"]["dead"] = _write_session(
         w, ids, now, DEAD_PID, "demo-ended", "cli", "idle",

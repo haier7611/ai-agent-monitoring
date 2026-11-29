@@ -1,0 +1,52 @@
+# CI (WP-07): tests and a release build on every push and pull request.
+# No secrets, no deploy, no publishing. Actions are pinned to full commit SHAs.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Python tests (system python3)
+        run: /usr/bin/python3 -m unittest discover -s tests
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Python tests (3.12)
+        run: python3 -m unittest discover -s tests
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      - name: JS tests
+        run: node --test 'tests/js/*.test.mjs'
+
+      - name: Swift tests
+        run: scripts/build_menubar.sh --test
+
+      - name: Release build
+        run: scripts/build_menubar.sh
+
+      - name: Shell scripts parse
+        run: |
+          for f in install.sh uninstall.sh scripts/release.sh scripts/build_menubar.sh scripts/measure.sh; do
+            bash -n "$f"
+          done

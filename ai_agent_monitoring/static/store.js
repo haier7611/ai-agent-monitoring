@@ -265,6 +265,55 @@ export function searchMatches(graph, query, limit = 1000) {
   return out;
 }
 
+// ---------------------------------------------------------------- session titles (WP-11)
+// A title can name a client, so presentation mode never shows one: the project
+// name is used instead, and the main agent's name is swapped before the tree,
+// map, detail or search read the graph.
+
+export function sessionLabel(session, presentation) {
+  if (!session) return '';
+  const project = typeof session.project === 'string' ? session.project : '';
+  if (presentation) return project;
+  return (typeof session.title === 'string' && session.title) || project;
+}
+
+export function mainLabel(session, main, presentation) {
+  const label = sessionLabel(session, presentation);
+  if (label) return label;
+  if (presentation) return 'main session';
+  return (main && typeof main.name === 'string' && main.name) || 'main session';
+}
+
+// The graph as the page shows it: same object when nothing changes, else a
+// shallow copy with only the main agent's name replaced.
+export function viewGraph(graph, session, presentation) {
+  if (!graph || !Array.isArray(graph.agents)) return graph;
+  const i = graph.agents.findIndex((a) => a && a.kind === 'main');
+  if (i < 0) return graph;
+  const name = mainLabel(session, graph.agents[i], presentation);
+  if (graph.agents[i].name === name) return graph;
+  const agents = graph.agents.slice();
+  agents[i] = { ...agents[i], name };
+  return { ...graph, agents };
+}
+
+// Memoised view of the state: `graph` replaced by viewGraph(); the state object
+// itself when the graph is unchanged, so `!==` checks on it keep working.
+export function createViewer() {
+  let last = { graph: undefined, title: undefined, project: undefined, presentation: undefined, out: undefined };
+  return function view(state) {
+    const session = (state.sessions || []).find((x) => x.id === state.selectedSession) || null;
+    const title = session ? session.title : undefined;
+    const project = session ? session.project : undefined;
+    if (state.graph !== last.graph || title !== last.title || project !== last.project
+      || state.presentation !== last.presentation) {
+      last = { graph: state.graph, title, project, presentation: state.presentation,
+        out: viewGraph(state.graph, session, state.presentation) };
+    }
+    return last.out === state.graph ? state : { ...state, graph: last.out };
+  };
+}
+
 export function agentDuration(a, now) {
   if (!a || typeof a.startedAt !== 'number') return null;
   const end = typeof a.endedAt === 'number' ? a.endedAt : now;
@@ -375,6 +424,31 @@ export function visibleSessions(state, now) {
     return d || String(a.id).localeCompare(String(b.id));
   });
   return list.slice(0, MAX_SESSION_CARDS);
+}
+
+// Launch link (WP-08, for the menu bar app): `/?t=<token>&session=<id>`. Returns the token, the
+// wanted session (only a well-formed id, spec 4.3) and the address to put back without either.
+const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+export function readLaunchParams(href) {
+  const url = new URL(href);
+  const token = url.searchParams.get('t') || '';
+  const raw = url.searchParams.get('session') || '';
+  const had = url.searchParams.has('t') || url.searchParams.has('session');
+  url.searchParams.delete('t');
+  url.searchParams.delete('session');
+  return { token, session: SESSION_ID_RE.test(raw) ? raw : '', had, clean: url.pathname + url.search + url.hash };
+}
+
+// First session to open: the one the link asked for, else this tab's last one, else the most
+// recent live one; null when none applies.
+export function chooseSession(state, { wanted = '', last = '' } = {}, now = Date.now() / 1000) {
+  const list = state.sessions || [];
+  for (const id of [wanted, last]) {
+    const hit = id && list.find((x) => x.id === id);
+    if (hit) return hit.id;
+  }
+  const live = visibleSessions({ ...state, sessionFilter: 'all', sort: 'recent' }, now).find((x) => x.live);
+  return live ? live.id : null;
 }
 
 export function liveCount(sessions) {

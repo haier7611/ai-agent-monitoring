@@ -1,4 +1,4 @@
-// WP-06: clusters, label budget and edge rules (pure functions). Run: node --test 'tests/js/*.test.mjs'
+// WP-06 / WP-08: clusters, label budget and edge rules (pure functions). Run: node --test 'tests/js/*.test.mjs'
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -189,10 +189,7 @@ test('messages only for the selected star; to a collapsed cluster one line "×n"
   assert.ok(open.message.some((x) => x.label.indexOf('re-check finding 12') >= 0), 'open workflow shows the summary');
 });
 
-test('twinkle cap: at most 20 working stars twinkle', () => {
-  const items = [];
-  for (let i = 0; i < 50; i++) items.push({ id: 'w' + i, type: 'star', status: i % 2 ? 'working' : 'done' });
-  const t = P.pickTwinklers(items);
-  assert.equal(t.size, 20);
-  assert.ok(t.has('w1') && !t.has('w0'));
+test('flat map: no 3D, orbit, twinkle or flight code left', () => {
+  const src = readFileSync(new URL('../../ai_agent_monitoring/static/map.js', import.meta.url), 'utf8');
+  for (const w of ['yaw', 'pitch', 'orbit', 'Orbit', 'twinkle', 'flyTo', 'FOCAL', 'sprite', 'rays(']) assert.ok(!src.includes(w), w);
 });

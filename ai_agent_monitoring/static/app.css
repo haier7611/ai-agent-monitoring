@@ -72,7 +72,8 @@ button { font: inherit; color: inherit; }
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px;
   padding: 10px 20px; background: var(--panel); border-bottom: 1px solid var(--line);
 }
-.brand { font-weight: 800; font-size: 17px; }
+.brand { display: inline-flex; align-items: center; gap: 8px; font-weight: 800; font-size: 17px; }
+.brand-mark { flex: none; display: block; }
 .chip-attn {
   display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; min-height: 36px;
   border-radius: 999px; background: var(--amber-chip-bg); border: 1px solid var(--amber-chip-line);
@@ -126,6 +127,7 @@ button { font: inherit; color: inherit; }
 .card-state.is-flag { color: var(--amber-text); font-weight: 600; }
 .card-ram { font-size: 12px; font-family: var(--mono); }
 .card-extra { font-size: 11px; color: var(--muted); }
+.card-project { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .card-tasks-btn {
   margin: 0 11px 8px; padding: 4px 8px; min-height: 32px; font-size: 11px; text-align: left;
   border-radius: 6px; border: 1px solid var(--line-2); background: none; color: #CBD5E1; cursor: pointer;
@@ -159,11 +161,11 @@ button { font: inherit; color: inherit; }
 .legend-models { display: flex; flex-wrap: wrap; gap: 8px; }
 .lm { display: inline-flex; align-items: center; gap: 5px; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex: none; }
-.fam-opus { background: var(--opus); box-shadow: 0 0 6px var(--opus); }
-.fam-fable { background: var(--fable); box-shadow: 0 0 6px var(--fable); }
-.fam-sonnet { background: var(--sonnet); box-shadow: 0 0 6px var(--sonnet); }
-.fam-haiku { background: var(--haiku); box-shadow: 0 0 6px var(--haiku); }
-.fam-other, .fam-unknown { background: var(--other); box-shadow: 0 0 6px var(--other); }
+.fam-opus { background: var(--opus); }
+.fam-fable { background: var(--fable); }
+.fam-sonnet { background: var(--sonnet); }
+.fam-haiku { background: var(--haiku); }
+.fam-other, .fam-unknown { background: var(--other); }
 .map-tools { position: absolute; left: 10px; bottom: 10px; display: flex; flex-wrap: wrap; gap: 6px; }
 .btn-map { background: rgba(16, 23, 44, 0.9); }
 .btn-map[aria-pressed="true"] { background: #1E2A4A; border-color: var(--sel-line); color: #FFFFFF; }

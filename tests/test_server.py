@@ -140,6 +140,31 @@ class LiveServerTests(unittest.TestCase):
         self.assertNotIn(b"http://", body)
         self.assertNotIn(b"https://", body)
 
+    # --- favicon (WP-12, ADR-016) --------------------------------------------
+
+    def test_favicon_served_without_token(self):
+        for path in ("/favicon.svg", "/favicon.ico"):
+            status, headers, body = self.request(path=path)
+            self.assertEqual(status, 200, path)
+            self.assertSecurityHeaders(headers)
+            self.assertEqual(headers["content-type"], "image/svg+xml", path)
+            self.assertTrue(body.startswith(b"<svg "), path)
+            self.assertNotIn(b"<script", body.lower())
+            self.assertNotIn(b"href", body.lower())
+
+    def test_favicon_foreign_host_403(self):
+        for path in ("/favicon.svg", "/favicon.ico"):
+            status, _, body = self.request(path=path, host="evil.com:%d" % self.port)
+            self.assertEqual(status, 403, path)
+            self.assertJsonError(body, "forbidden")
+
+    def test_favicon_other_paths_and_methods_not_served(self):
+        for path in ("/favicon.png", "/favicon.svg/", "/static/favicon.svg", "/FAVICON.ICO"):
+            status, _, _ = self.request(path=path)
+            self.assertEqual(status, 403, path)
+        status, _, _ = self.request(method="POST", path="/favicon.ico")
+        self.assertEqual(status, 403)
+
     # --- token failures ------------------------------------------------------
 
     def test_missing_token_403(self):
@@ -527,10 +552,12 @@ class SessionsEndpointTests(unittest.TestCase):
         live = [x for x in data["sessions"] if x["live"]]
         self.assertEqual([(x["pid"], x["rssKB"], x["entrypoint"]) for x in live], [(41001, 300000, "vscode")])
         for item in data["sessions"]:
-            self.assertEqual(sorted(item), sorted(["id", "pid", "project", "entrypoint", "state", "live",
+            self.assertEqual(sorted(item), sorted(["id", "pid", "title", "project", "entrypoint", "state", "live",
                                                    "startedAt", "idleSince", "rssKB", "agentCount",
                                                    "backgroundTasks"]))
         self.assertNotIn(b"/Users/dev", body)
+        titles = sorted(x["title"] for x in data["sessions"])
+        self.assertEqual(titles, ["Synthetic renamed session", "Synthetic title", "demo demo-large"])   # WP-11
 
     def test_etag_and_304(self):
         status, headers, body = self.get()
@@ -677,6 +704,16 @@ class GraphEndpointTests(unittest.TestCase):
         for marker in (b"Synthetic message body", b"Synthetic prompt", b"Synthetic result", b"/Users/dev",
                        b"xxxxxxxxxxxx", b"step 0 ok"):
             self.assertNotIn(marker, body)
+
+    def test_main_name_is_session_title(self):
+        """WP-11: after a discovery scan the main agent is named by the session title."""
+        from ai_agent_monitoring import sessions
+
+        sessions.scan(self.fx.root, now=mf.DEFAULT_NOW, ps=lambda: None)   # fixture time: listed as ended
+        status, _h, body = self.get("session=" + self.sid)
+        self.assertEqual(status, 200)
+        main = json.loads(body.decode("utf-8"))["agents"][0]
+        self.assertEqual((main["kind"], main["name"]), ("main", "demo demo-large"))
 
     def test_etag_304_and_incremental(self):
         status, headers, body = self.get("session=" + self.sid)

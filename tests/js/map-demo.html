@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Star map demo (dev only)</title>
+<title>Agent map demo (dev only)</title>
 <style>
   html, body { margin: 0; height: 100%; background: #070B16; color: #E2E8F0; font: 13px system-ui, -apple-system, "Segoe UI", sans-serif; }
   .wrap { position: relative; height: 100%; }
@@ -25,7 +25,6 @@
     <button id="zi" aria-label="Zoom in">+</button>
     <button id="fit">Fit</button>
     <button id="col">Collapse all</button>
-    <button id="orb" aria-pressed="false">Orbit</button>
     <button id="rm" aria-pressed="false">Reduced motion</button>
     <button id="pres" aria-pressed="false">Presentation</button>
     <button id="add">Add 20 agents</button>
@@ -41,7 +40,9 @@
   var canvas = document.getElementById('map');
   var map = AgentMap.create(canvas, {
     onSelect: function (id) { document.getElementById('sel').textContent = id ? 'Selected: ' + id : 'No selection'; map.setSelection(id); },
-    onHover: function () {}
+    onHover: function () {},
+    // keep the fit clear of the button row, like the page
+    insets: function () { return { top: 0, right: 0, left: 0, bottom: canvas.getBoundingClientRect().bottom - document.querySelector('.bar').getBoundingClientRect().top }; }
   });
   map.setGraph(graph);
   if (q.get('expand')) map.expand(q.get('expand'));
@@ -52,7 +53,6 @@
   document.getElementById('zi').onclick = function () { map.zoomIn(); };
   document.getElementById('fit').onclick = function () { map.fit(); };
   document.getElementById('col').onclick = function () { map.collapseAll(); };
-  document.getElementById('orb').onclick = function () { press('orb', map.toggleOrbit()); };
   var rm = false, pres = false, att = false;
   document.getElementById('rm').onclick = function () { rm = !rm; press('rm', rm); map.setReducedMotion(rm); };
   document.getElementById('pres').onclick = function () { pres = !pres; press('pres', pres); map.setPresentation(pres); };
@@ -78,10 +78,10 @@
   }
   setInterval(showPerf, 1000); showPerf();
   if (q.has('bench')) {
-    // full redraw (static + animation layer) while rotating, as during a drag
+    // full redraw (static + overlay layer) while panning, as during a drag
     // getImageData forces the GPU canvas to finish each frame, so the figure is the real cost
     var n = 60, ctx = canvas.getContext('2d'), t0 = performance.now();
-    for (var i = 0; i < n; i++) { var c = map._camera(); map._camera({ yaw: c.yaw + 0.01 }); map._redrawNow(); ctx.getImageData(0, 0, 1, 1); }
+    for (var i = 0; i < n; i++) { var c = map._camera(); map._camera({ tx: c.tx + 0.5 }); map._redrawNow(); ctx.getImageData(0, 0, 1, 1); }
     var ms = (performance.now() - t0) / n;
     document.title = 'bench ' + ms.toFixed(2) + ' ms';
     var out = document.createElement('div'); out.id = 'bench'; out.textContent = 'bench full redraw ' + ms.toFixed(2) + ' ms'; document.body.appendChild(out);

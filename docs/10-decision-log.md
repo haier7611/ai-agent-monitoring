@@ -67,6 +67,58 @@ Append-only. A later ADR overrides an earlier one; a change to a decision is app
 - **Consequences**: every change to `server.py` gets the security section of the audit (AUD-01 Medium 2).
 
 <!-- Template:
+### ADR-012 Flat 2D map replaces the 3D starlight map - **Accepted (owner, 2026-11-28)**
+
+- **Context**: after using v1 the owner wants a simpler map.
+- **Options**: A flat 2D left-to-right flow / B tree list only / C keep the layout, drop 3D only.
+- **Decision**: A. Plain dots coloured by model family, straight lines, labels; scroll zoom + drag pan only; no 3D camera, rays, twinkle, orbit or flights; a small pulse on working agents is the only motion. Keeps the append-only layout, workflow phase columns, clusters, label budget and selective edges (ADR-009 otherwise stands).
+- **Owner**: "i think we need to back to basic design for agent mapping" - chose "Flat 2D flow".
+
+### ADR-013 Menu bar app that starts with the Mac - **Accepted (owner, 2026-11-28)**
+
+- **Context**: the owner does not want to start the monitor after every restart, and wants it to behave like Stats (mac-stats.com): an icon in the menu bar with a native drop-down like the macOS battery menu.
+- **Options**: A small native Swift menu bar app that starts the Python monitor and shows a summary / B background LaunchAgent only, no icon / C full native rewrite.
+- **Decision**: A. A Swift AppKit menu bar app (`NSStatusItem` + native `NSMenu`), registered as a login item (`SMAppService`), launches the bundled Python monitor in service mode as its child and restarts it if it dies. The dashboard stays in the browser. This is the one exception to ADR-006 (stdlib Python only): the menu bar app is Swift with system frameworks only, no third-party packages; the monitor stays Python stdlib.
+- **Service mode**: fixed port 7311; the access code is created once and kept in `~/Library/Application Support/AI Agent Monitoring/token` (folder 0700, file 0600), so a bookmark keeps working after restarts; `agentmon url` prints the link.
+- **Owner**: "make it run as service, so everything laptop reset, i dont need to run it again"; "can we do something like stats service on github that will run with device?"; screenshot of the battery menu "like this"; "https://mac-stats.com".
+- **Consequences**: the menu app polls `/api/sessions` every 15 s, so the "no work with no client" rule now means "only the light session scan while just the menu app is connected" (spec 7). RAM of the menu app is measured and published; target <= 25 MB.
+
+### ADR-014 Agent definitions, enforced guards and a real-data check - **Accepted (owner, 2026-11-28)**
+
+- **Context**: Fable review of the WP-01..06 build (27 Nov): rules retyped in every brief; prose rules failed once (privacy slip); four real-data bugs reached APPROVE because nobody but the lead could look at real data.
+- **Options**: A try on this project first / B put into the dev-harness starter now / C written guide only.
+- **Decision**: A. `.claude/agents/author.md` (Opus) and `auditor.md` (Sonnet, no Edit tool) hold the standing rules; `.claude/settings.json` denies `git commit`/`git push` and reads of Claude Code transcripts, session files and the service token; a PreToolUse hook blocks shell commands touching `.claude/projects`, `.claude/sessions` or the token folder, except `scripts/real_check.py`; a SubagentStop hook warns about leftover monitor processes. `scripts/real_check.py` prints counts only and fails on spec invariants (one main per graph, main never waiting, known enums, no orphans, <=5% unknown family). Low-only fixes need no confirmation audit.
+- **Owner**: "A please".
+- **Consequences**: these rules also apply to the owner's own Claude sessions in this folder (committing stays a terminal action). Copy into dev-harness once proven. Item 5 (agent commits on worktree branches) not decided.
+
+### ADR-015 Show sessions by their Claude title - **Accepted (owner, 2026-11-28)**
+
+- **Context**: the owner wants sessions named like the Claude Code sidebar (screenshot), not by project folder.
+- **Decision**: title = latest custom-title > session file `name` > latest ai-title > project name (WP-11 rules). Read with a bounded 64 KB transcript tail only when the file changed; this relaxes the WP-02 "stat-only discovery" rule for this one field. Presentation mode hides titles, because titles can name clients.
+- **Owner**: "can I see the name of main agent like this" (screenshot of the Claude sidebar).
+
+### ADR-016 Logo: Ring, adjusted away from look-alikes; logo not under MIT - **Accepted (owner "go ahead" on the lead's recommendation, 2026-11-28)**
+
+- **Context**: six original logo options (canvas https://claude.ai/artifact/26FCBsvSWarWtoX91kgXub). Similarity check: four equal coloured arcs resemble the CentOS logo; three equal arcs resemble Elo. The menu bar currently uses an Apple SF Symbol, which Apple's terms do not allow as a logo/brand mark.
+- **Decision**: option 4 Ring, redrawn: three arcs of unequal length (progress), white and grey with one teal "running" arc, a short faint arc, white centre node; menu bar version is one-colour template (three unequal arcs + node). Masters in `assets/logo.svg` and `assets/logo-template.svg`. Replace the SF Symbol in the menu bar, add the browser favicon and the app icon. Option A: code stays MIT; the name and logo are not licensed for other products (README "Trademarks" note).
+- **Owner**: "go ahead" (after "please also check the design icon license, to make sure not dont conflit with other").
+- **Consequences**: WP-12. Not a legal clearance; a register search is needed only if the owner ever files a trademark.
+- **2026-11-28 change (owner)**: "number 3" - the logo is option 3 **Pipeline** instead of Ring: phase columns narrowing to one white node (four columns-dots teal/lime, two violet, one white; dotted handover lines). Menu bar template: four solid dots reading as an arrow. No close look-alike found in the similarity check. Masters in assets/ replaced; the trademark note (option A) stands.
+
+### ADR-017 One-line install from a GitHub Release - **Accepted (owner, 2026-11-28)**
+
+- **Options**: A `curl -fsSL .../install.sh | bash` downloading a ready-built app from a GitHub Release with SHA-256 check / B Homebrew cask in a personal tap / C build from source.
+- **Decision**: A now (WP-07). B and Apple signing/notarisation later, before wide sharing. The owner makes the repo public and publishes releases himself; agents only prepare `install.sh`, `uninstall.sh`, `scripts/release.sh` and the README.
+- **Owner**: "go a head".
+- **Consequences**: requires the Command Line Tools (for /usr/bin/python3); the script detects and starts Apple's installer. Ad-hoc signed app: a curl download carries no quarantine flag, so it opens normally.
+
+### ADR-018 Memory figures reported, not enforced - **Accepted (owner, 2026-11-28)**
+
+- **Context**: measured on a busy Mac: monitor idle 6-13 MB, up to 17 MB after use (old limits 12/16 MB, sometimes exceeded by a few hundred KB); menu app 11-16 MB Activity Monitor "Memory" (phys_footprint), RSS 27-59 MB, no growth over a 60-min soak.
+- **Options**: A realistic limits (menu 20 MB footprint, monitor 14/20/25 MB) / B keep tight and trim / C report only.
+- **Decision**: C. `scripts/measure.sh` and the soak print and record the figures and never fail on them; the README publishes the measured table (Activity Monitor "Memory" first, RSS second). Lightness stays the main goal (ADR-003): a change that clearly raises memory is still called out in its hand-over and audit. Overrides the hard-limit wording in ADR-010 and spec 7.
+- **Owner**: "Report only, no limits".
+
 ### ADR-NNN [Title] - **Proposed | Accepted (owner, YYYY-MM-DD) | Superseded by ADR-NNN**
 
 - **Context**: what problem, what evidence.

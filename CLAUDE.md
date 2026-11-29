@@ -1,6 +1,6 @@
 # AI Agent Monitoring - agent instructions
 
-A tiny, local, read-only monitor for Claude Code sessions on one Mac: lists sessions (RAM, idle, background tasks) and shows a live 3D "starlight" map of every agent in the chosen session, including workflow agents. Main goal: least RAM and CPU (ADR-003). Open source, MIT.
+A tiny, local, read-only monitor for Claude Code sessions on one Mac: lists sessions (RAM, idle, background tasks) and shows a live flat 2D map (ADR-012) of every agent in the chosen session, including workflow agents. Main goal: least RAM and CPU (ADR-003). Open source, MIT.
 
 This repo follows the **lead dev workflow** (skill `lead-dev-workflow`, repo `haier7611/dev-harness`).
 
@@ -15,12 +15,14 @@ This repo follows the **lead dev workflow** (skill `lead-dev-workflow`, repo `ha
 
 ## Stack
 
-Python 3.9+ standard library only (no third-party runtime packages). Front end: hand-written HTML/CSS/JS, Canvas2D, no framework, no CDN, no external fonts. No database, no network calls.
+Python 3.9+ standard library only (no third-party runtime packages). Menu bar app (`menubar/`, ADR-013): Swift + AppKit/ServiceManagement only, built with `scripts/build_menubar.sh`. Front end: hand-written HTML/CSS/JS, Canvas2D, no framework, no CDN, no external fonts. No database, no network calls.
 
 ## Commands
 
 - run: `python3 -m ai_agent_monitoring` (installed command `agentmon`) | test: `python3 -m unittest discover -s tests` | budget: `scripts/measure.sh`
 - dev only (front end): `node --test 'tests/js/*.test.mjs'` - Node is never a runtime dependency
+- real data (counts only, the one allowed reader of ~/.claude): `/usr/bin/python3 scripts/real_check.py`
+- agents: `.claude/agents/author.md`, `auditor.md`; guards in `.claude/settings.json` + `.claude/hooks/` (ADR-014)
 
 ## Hard rules
 
@@ -32,7 +34,7 @@ Python 3.9+ standard library only (no third-party runtime packages). Front end: 
 6. Shared machines: check a stack is yours before starting, stopping or resetting it; never destroy data without a backup.
 7. Never open `~/.claude/sessions/*.key` or `messagingSock`. Never store, log or write to disk prompt/result/message/step text. No work while no client is connected. Bind 127.0.0.1 only.
 8. Test fixtures are synthetic: no real client data, names, employers or emails. Never point tests at the real `~/.claude`.
-9. Every change states its RAM impact; the budget in spec section 7 is a hard limit.
+9. Every change states its RAM impact (measured). Spec 7 figures are reported targets, not hard limits (ADR-018), but lightness stays the main goal: call out any clear increase.
 
 ## Conventions
 

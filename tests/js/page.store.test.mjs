@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   initialState, reduce, createStore, applyGraphDelta, applySessionsDelta, streamEventToActions,
-  normaliseDetail,
+  normaliseDetail, readLaunchParams, chooseSession,
 } from '../../ai_agent_monitoring/static/store.js';
 import { agent, graph, session } from './page-helpers.mjs';
 
@@ -151,3 +151,36 @@ test('detail normaliser caps lengths and reads the WP-04 shape', () => {
   const empty = normaliseDetail(null);
   assert.deepEqual(empty, { task: '', steps: [], result: '', messages: [] });
 });
+
+test('launch link: ?t= and ?session= are read, then both stripped from the address', () => {
+  const p = readLaunchParams('http://127.0.0.1:7311/?t=abc123&session=sess-1_A&x=1#h');
+  assert.equal(p.token, 'abc123');
+  assert.equal(p.session, 'sess-1_A');
+  assert.equal(p.had, true);
+  assert.equal(p.clean, '/?x=1#h');
+  const q = readLaunchParams('http://127.0.0.1:7311/?session=../etc');
+  assert.equal(q.session, '', 'malformed id ignored');
+  assert.equal(q.clean, '/', 'still stripped');
+  assert.equal(readLaunchParams('http://127.0.0.1:7311/?session=' + 'a'.repeat(65)).session, '');
+  const none = readLaunchParams('http://127.0.0.1:7311/');
+  assert.deepEqual({ ...none }, { token: '', session: '', had: false, clean: '/' });
+});
+
+test('chooseSession: the linked session if listed, else the last one, else the most recent live one', () => {
+  const s = { ...initialState(), sessions: [
+    session('old', { live: false, state: 'ended', idleSince: 100 }),
+    session('live1', { idleSince: 2000 }), session('live2', { idleSince: 3000 }), session('last') ] };
+  assert.equal(chooseSession(s, { wanted: 'old', last: 'last' }, 4000), 'old');
+  assert.equal(chooseSession(s, { wanted: 'gone', last: 'last' }, 4000), 'last', 'unknown id falls back');
+  assert.equal(chooseSession(s, { wanted: 'gone', last: 'gone2' }, 4000), chooseSession(s, {}, 4000));
+  assert.ok(['live1', 'live2', 'last'].includes(chooseSession(s, {}, 4000)));
+  assert.equal(chooseSession({ ...initialState(), sessions: [session('e', { live: false, state: 'ended' })] }, { wanted: 'x' }, 4000), null);
+});
+
+test('app.js strips the launch parameters with replaceState and uses chooseSession', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../../ai_agent_monitoring/static/app.js', import.meta.url), 'utf8');
+  assert.match(src, /history\.replaceState\(null, '', p\.clean\)/);
+  assert.match(src, /chooseSession\(s, \{ wanted: launch\.session/);
+});
+

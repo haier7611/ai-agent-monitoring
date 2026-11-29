@@ -1,4 +1,4 @@
-// WP-06: render loop gating with a fake rAF, timers, visibility and IntersectionObserver;
+// WP-06 / WP-08: render loop gating with a fake rAF, timers, visibility and IntersectionObserver;
 // destroy() removes every listener and timer. Run: node --test 'tests/js/*.test.mjs'
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -79,9 +79,10 @@ test('pure gating: animate only when working, visible, on screen and motion allo
   assert.equal(P.shouldAnimate({ ...base, reducedMotion: true }), false);
   assert.equal(P.frameInterval(base), 100);
   assert.equal(P.frameInterval({ ...base, working: false }), 0);
-  assert.equal(Math.round(P.frameInterval({ ...base, working: false, dragging: true })), 67);
-  assert.equal(Math.round(P.frameInterval({ ...base, orbiting: true })), 67);
-  assert.equal(P.frameInterval({ ...base, dragging: true, visible: false }), 0);
+  assert.equal(P.frameInterval({ ...base, working: false, dragging: true }), 0, 'a drag redraws on change, no loop');
+  assert.equal(P.frameInterval({ ...base, visible: false }), 0);
+  assert.equal(P.frameInterval({ ...base, onScreen: false }), 0);
+  assert.equal(P.frameInterval({ ...base, reducedMotion: true }), 0);
 });
 
 test('nothing working: one draw, then no frames scheduled', () => {
@@ -142,15 +143,14 @@ test('map off screen: no frames scheduled', () => {
   map.destroy();
 });
 
-test('reduced motion (toggle or OS setting): no loop, no orbit', () => {
+test('reduced motion (toggle or OS setting): no loop', () => {
   const env = fakeEnv();
   const map = make(env);
   map.setGraph(makeDemoGraph());
   map.setReducedMotion(true);
   env.flush();
   assert.equal(env.pending(), 0);
-  assert.equal(map.toggleOrbit(), false);
-  map.fit(); // a cut, not a flight
+  map.fit(); // a cut, never a flight
   env.flush();
   assert.equal(env.pending(), 0);
   map.destroy();
@@ -164,23 +164,57 @@ test('reduced motion (toggle or OS setting): no loop, no orbit', () => {
   map2.destroy();
 });
 
-test('orbit runs at 15 fps and stops after 60 s without input; onOrbitChange reports each change', () => {
+test('drag pans, wheel zooms around the pointer, keys pan and zoom; no loop afterwards', () => {
   const env = fakeEnv();
-  const calls = [];
-  const map = make(env, { onOrbitChange: (on) => calls.push(on) });
+  const map = make(env);
   map.setGraph(makeDemoGraph({ allDone: true }));
   env.flush();
-  assert.equal(map.toggleOrbit(), true);
+  assert.equal(map.toggleOrbit, undefined, 'no orbit');
+  assert.equal(map.onOrbitChange, undefined);
+  const c0 = map._camera();
+  env.canvas.fire('pointerdown', { pointerId: 1, button: 0, clientX: 100, clientY: 100 });
+  env.canvas.fire('pointermove', { pointerId: 1, clientX: 140, clientY: 70 });
+  env.canvas.fire('pointerup', { pointerId: 1, clientX: 140, clientY: 70, type: 'pointerup' });
+  const c1 = map._camera();
+  assert.ok(Math.abs((c0.tx - c1.tx) * c1.zoom - 40) < 1e-6 && Math.abs((c0.ty - c1.ty) * c1.zoom + 30) < 1e-6, 'pans by the drag');
+  assert.equal(c1.zoom, c0.zoom);
   env.flush();
-  assert.equal(Math.round([...env.timers.values()][0].ms), 67);
-  assert.deepEqual(calls, [true]);
-  env.t += 61000;
-  env.flush(); env.flush();
+  assert.equal(env.pending(), 0, 'drag ends: nothing scheduled');
+  const under = P.unproject(600, 150, c1, 800, 600);
+  env.canvas.fire('wheel', { deltaY: -100, clientX: 600, clientY: 150, preventDefault() {} });
+  const c2 = map._camera();
+  assert.ok(c2.zoom > c1.zoom);
+  const still = P.unproject(600, 150, c2, 800, 600);
+  assert.ok(Math.abs(still.x - under.x) < 1e-6 && Math.abs(still.y - under.y) < 1e-6, 'zoom around the pointer');
+  env.canvas.fire('keydown', { key: 'ArrowLeft', preventDefault() {} });
+  assert.ok(map._camera().tx < c2.tx, 'arrow pans');
+  env.canvas.fire('keydown', { key: '+', preventDefault() {} });
+  assert.ok(map._camera().zoom > c2.zoom);
+  env.canvas.fire('keydown', { key: 'f', preventDefault() {} });
+  assert.equal(map._camera().zoom, map._camera().baseZoom, 'F fits');
+  env.flush();
   assert.equal(env.pending(), 0);
-  assert.deepEqual(calls, [true, false], 'auto-stop after 60 s idle is reported');
-  assert.equal(map.toggleOrbit(), true);
-  env.canvas.fire('keydown', { key: ' ' });
-  assert.deepEqual(calls, [true, false, true, false], 'button and Space');
+  map.destroy();
+});
+
+test('selecting an agent centres it at once (no animation)', () => {
+  const env = fakeEnv();
+  const map = make(env);
+  const g = makeDemoGraph({ allDone: true });
+  map.setGraph(g);
+  env.flush();
+  const id = g.agents.find((a) => a.kind === 'nested').id;
+  map.setSelection(id);
+  const st = P.layoutGraph(makeDemoGraph({ allDone: true }), P.newLayout());
+  const p = P.project(st.pos.get(id), map._camera(), 800, 600);
+  assert.equal(p.x, 400); assert.equal(p.y, 300);
+  env.flush();
+  assert.equal(env.pending(), 0, 'no flight frames');
+  // a folded workflow agent expands its cluster and is centred too
+  const wfa = g.agents.find((a) => a.workflowId === 'wf_r3p0aud1').id;
+  map.setSelection(wfa);
+  const q = P.project(st.pos.get(wfa), map._camera(), 800, 600);
+  assert.equal(q.x, 400); assert.equal(q.y, 300);
   map.destroy();
 });
 
@@ -259,17 +293,16 @@ test('first graph is fitted (also after an empty one); later updates never move 
   const st = P.layoutGraph(makeDemoGraph(), P.newLayout());
   const mainP = P.project(st.pos.get('main'), cam, 800, 600);
   assert.ok(mainP.x > 0 && mainP.x < 800, 'main on screen');
-  map._camera({ yaw: 0.4 }); // the user turned it
+  map._camera({ tx: cam.tx + 40 }); // the user moved it
   const g2 = makeDemoGraph();
   g2.agents.push({ id: 'zz', parentId: 'main', kind: 'direct', name: 'late', status: 'working', family: 'haiku' });
   map.setGraph(g2);
-  assert.equal(map._camera().yaw, 0.4);
+  assert.equal(map._camera().tx, cam.tx + 40);
   assert.equal(map._camera().zoom, cam.zoom);
-  assert.equal(map._camera().tx, cam.tx);
+  assert.equal(map._camera().ty, cam.ty);
   map.setGraph(makeDemoGraph({ small: true, session: 'other-session' }));
   const c3 = map._camera();
-  assert.equal(c3.yaw, 0, 'new session starts from the default view');
-  assert.notEqual(c3.zoom, cam.zoom, 'new session fitted');
+  assert.notEqual(c3.tx, cam.tx + 40, 'new session fitted, not the moved view');
   assert.equal(c3.zoom, c3.baseZoom);
   map.destroy();
 });
@@ -300,3 +333,41 @@ test('scheduler: one pending wake-up at most', () => {
   assert.equal(env.pending(), 0);
   s.stop();
 });
+
+test('fit uses the insets() option; a throwing insets() is ignored', () => {
+  const cams = [null, () => ({ top: 0, right: 0, bottom: 250, left: 0 }), () => { throw new Error('x'); }].map((insets) => {
+    const env = fakeEnv();
+    const map = make(env, insets ? { insets } : {});
+    map.setGraph(makeDemoGraph());
+    const c = map._camera();
+    map.destroy();
+    return c;
+  });
+  assert.ok(cams[1].zoom < cams[0].zoom, 'less room: smaller zoom');
+  assert.ok(cams[1].ty > cams[0].ty, 'content moved up, clear of the bottom overlay');
+  assert.deepEqual(cams[2], cams[0], 'throwing insets() = no insets');
+});
+
+test('selecting an agent counts as moving the view: a resize no longer re-fits', () => {
+  const env = fakeEnv();
+  const map = make(env);
+  const g = makeDemoGraph({ allDone: true });
+  map.setGraph(g);
+  const id = g.agents.find((a) => a.kind === 'nested').id;
+  map.setSelection(id);
+  const c = map._camera();
+  env.canvas.clientWidth = 640; env.canvas.clientHeight = 480;
+  env.ros[0].cb([]);
+  const c2 = map._camera();
+  assert.equal(c2.tx, c.tx); assert.equal(c2.ty, c.ty); assert.equal(c2.zoom, c.zoom);
+  // without a selection, a resize does re-fit
+  const env2 = fakeEnv();
+  const map2 = make(env2);
+  map2.setGraph(g);
+  const d = map2._camera();
+  env2.canvas.clientWidth = 640; env2.canvas.clientHeight = 480;
+  env2.ros[0].cb([]);
+  assert.notEqual(map2._camera().zoom, d.zoom);
+  map.destroy(); map2.destroy();
+});
+

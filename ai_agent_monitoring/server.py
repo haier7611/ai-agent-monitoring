@@ -44,7 +44,12 @@ closed client is noticed within POLL_EVERY (1 s) or on the first failed write,
 and its connection slot is released. `GET /api/agent` (WP-04) is the only
 endpoint that reads step and result text, on demand (detail.py).
 
-Fail closed: apart from the page and its four static files (no data in them),
+`GET /api/health` (WP-09) answers `{"ok", "app", "version", "rssKB"}` without a
+scan: rssKB comes from a one-pid `ps` (cached HEALTH_RSS_TTL s), so the service
+mode start-up probe and the menu app can tell a working monitor from another
+program on the port cheaply.
+
+Fail closed: apart from the page, its four static files and the favicon (no data in them),
 nothing about the app is revealed before the token check passes.
 Request logs (only with --verbose) hold method, path and status - never the
 query string, the token or the raw request line.
@@ -83,6 +88,8 @@ WRITE_TIMEOUT = 10.0      # per send, so a client that never reads cannot hold a
 MAX_CONNECTIONS = 32
 GRAPH_IDLE_DROP = 30.0    # s after the last /api/graph or fallback /api/agent request
 RECV_CHUNK = 4096
+HEALTH_RSS_TTL = 5.0      # s a /api/health RSS reading is reused
+APP_ID = "ai-agent-monitoring"
 
 SECURITY_HEADERS = (
     ("Content-Security-Policy", "default-src 'self'"),
@@ -113,6 +120,10 @@ STATIC_ASSETS = {
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/store.js": ("store.js", "text/javascript; charset=utf-8"),
     "/map.js": ("map.js", "text/javascript; charset=utf-8"),
+    # The logo (ADR-016). Browsers that ignore the <link rel="icon"> still ask
+    # for /favicon.ico; it gets the same SVG with its real type, not a 403.
+    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    "/favicon.ico": ("favicon.svg", "image/svg+xml"),
 }
 
 _STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -166,7 +177,10 @@ class MonitorServer(socketserver.ThreadingTCPServer):
     def __init__(self, port: int, claude_dir: str, token: str, verbose: bool = False,
                  request_deadline: float = REQUEST_DEADLINE,
                  max_connections: int = MAX_CONNECTIONS, other_tools=None, ps_runner=None,
-                 live_timings=None):
+                 live_timings=None, reuse_address=False):
+        # Service mode only (WP-09): rebinding the fixed port while old
+        # connections sit in TIME_WAIT, after a probe found no listener on it.
+        self.allow_reuse_address = bool(reuse_address)
         self.claude_dir = claude_dir
         self.live_timings = dict(live_timings or {})   # tests shorten the stream timers
         self._hub = None                 # live.Hub, created on the first stream / detail
@@ -191,6 +205,8 @@ class MonitorServer(socketserver.ThreadingTCPServer):
         self.refused = 0         # connections closed because the cap was reached
         self._slots = threading.Lock()
         self._static = {}               # path -> bytes, read once on first request
+        self._health_rss = None         # (clock(), rss_kb) of the last /api/health reading
+        self._health_lock = threading.Lock()
         super().__init__((BIND_HOST, port), RequestHandler)
 
     def process_request(self, request, client_address):
@@ -326,6 +342,33 @@ class MonitorServer(socketserver.ThreadingTCPServer):
                     raise LookupError("agent") from None
         return json.dumps(detail.build(guard, ctx), separators=(",", ":")).encode("utf-8")
 
+    def health_body(self) -> bytes:
+        """`{"ok":true,"app":...,"version":...,"rssKB":int}` - no scan, no file read."""
+        from ai_agent_monitoring import __version__
+
+        with self._health_lock:
+            now = self.clock()
+            cached = self._health_rss
+            if cached is not None and now - cached[0] < HEALTH_RSS_TTL:
+                rss = cached[1]
+            else:
+                rss = self.own_rss()
+                self._health_rss = (now, rss)
+        return ('{"ok":true,"app":"%s","version":"%s","rssKB":%d}'
+                % (APP_ID, __version__, rss)).encode("utf-8")
+
+    def own_rss(self) -> int:
+        """Current RSS in KB from a one-pid `ps`; if that fails, the peak RSS from getrusage."""
+        from ai_agent_monitoring.procs import own_rss_kb
+
+        rss = own_rss_kb()
+        if rss is None:
+            import resource
+
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            rss = peak // 1024 if sys.platform == "darwin" else peak   # bytes on macOS, KB on Linux
+        return int(rss)
+
     def server_close(self):
         hub = self._hub
         if hub is not None:
@@ -434,15 +477,16 @@ def create_server(port: int = DEFAULT_PORT, claude_dir: str = "", token: str = "
                   verbose: bool = False, tries: int = PORT_TRIES,
                   request_deadline: float = REQUEST_DEADLINE,
                   max_connections: int = MAX_CONNECTIONS, other_tools=None,
-                  ps_runner=None, live_timings=None) -> MonitorServer:
+                  ps_runner=None, live_timings=None, reuse_address=False) -> MonitorServer:
     """Bind 127.0.0.1 on `port`, or the next free one, trying `tries` ports in all.
 
-    Port 0 asks the OS for any free port. `request_deadline` and
+    Port 0 asks the OS for any free port; `tries=1` binds `port` exactly (service mode). `request_deadline` and
     `max_connections` are injectable for tests; production uses the defaults.
     """
     token = token or new_token()
     opts = dict(verbose=verbose, request_deadline=request_deadline, max_connections=max_connections,
-                other_tools=other_tools, ps_runner=ps_runner, live_timings=live_timings)
+                other_tools=other_tools, ps_runner=ps_runner, live_timings=live_timings,
+                reuse_address=reuse_address)
     if port == 0:
         return MonitorServer(0, claude_dir, token, **opts)
     last_port = min(port + tries, 65536) - 1
@@ -487,6 +531,8 @@ class RequestHandler(socketserver.BaseRequestHandler):
         if method != "GET":
             return self._send_json(405, "method_not_allowed", "Only GET is supported.",
                                    extra=(("Allow", "GET"),))
+        if path == "/api/health":
+            return self._health()
         if path == "/api/sessions":
             return self._sessions(headers)
         if path == "/api/graph":
@@ -563,6 +609,14 @@ class RequestHandler(socketserver.BaseRequestHandler):
             pass   # client gone or not reading (write timeout): release the slot
         finally:
             hub.unsubscribe(sub)
+
+    def _health(self):
+        try:
+            body = self.server.health_body()
+        except Exception as exc:  # never leak details; log the class name only
+            self.server.log("health failed (%s)" % type(exc).__name__)
+            return self._send_json(500, "health_failed", "Could not read the monitor health.")
+        return self._send(200, body, "application/json")
 
     def _sessions(self, headers):
         try:

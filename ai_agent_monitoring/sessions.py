@@ -1,8 +1,10 @@
 """Session discovery (spec 4.3, 5.1): who is running, how busy, how heavy.
 
 One scan = one `ps` snapshot + reading the small `sessions/<pid>.json` files
-(through fsguard) + `os.scandir`/`stat` of `projects/`. Transcripts and agent
-logs are never opened here - only their names and mtimes are looked at.
+(through fsguard) + `os.scandir`/`stat` of `projects/`. Agent logs are never
+opened here - only their names and mtimes are looked at. The one exception
+(ADR-015, WP-11): the session title is sniffed from at most the last 64 KB of a
+transcript, and only when its (device, inode, size) changed since the last scan.
 
 Rules (the spec 4.3 text is the source of truth; constants below match it):
 
@@ -40,6 +42,12 @@ WALK_MAX_ENTRIES = 20000
 MAX_TASKS = 50
 MAX_NAME = 64
 BUSY_WINDOW = 120                 # s; with no `status`, recent activity counts as working
+TITLE_MAX = 60                    # characters served for a title (spec 4.3)
+TITLE_TAIL = 64 * 1024            # bytes of a transcript read for its title, at most
+NAME_SOURCES = ("user", "auto")   # session-file nameSource values whose `name` is a title
+TITLE_LINE_MAX = 4096             # title lines longer than this are skipped
+_CUSTOM_TITLE = b'"type":"custom-title"'
+_AI_TITLE = b'"type":"ai-title"'
 _SAFE_ID = frozenset("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_")
 
 # Real `entrypoint` values seen in sessions/*.json (Claude Code 2.1.312): only
@@ -77,6 +85,152 @@ def folder_tail(folder: str) -> str:
     (AUD-02); a real name that holds `-` cannot be recovered from it."""
     parts = [p for p in folder.split("-") if p]
     return parts[-1] if parts else ""
+
+
+def _drop_char(o: int) -> bool:
+    """Control characters (C0, DEL, C1) and invisible format/bidi controls."""
+    return (o < 32 or 127 <= o < 160 or 0x200B <= o <= 0x200F or 0x202A <= o <= 0x202E
+            or 0x2060 <= o <= 0x206F or o == 0xFEFF or o == 0x2028 or o == 0x2029)
+
+
+def clean_title(value) -> str:
+    """A title fit to serve: control characters removed, white space squeezed,
+    at most TITLE_MAX characters; "" for anything that is not a usable string."""
+    if not isinstance(value, str) or not value:
+        return ""
+    value = value[:TITLE_MAX * 8]
+    text = "".join(" " if ch in "\t\n\r" else ch for ch in value if ch in "\t\n\r" or not _drop_char(ord(ch)))
+    return " ".join(text.split())[:TITLE_MAX].rstrip()
+
+
+def sniff_titles(data: bytes, start_partial: bool):
+    """(custom, ai) - the latest `custom-title` and `ai-title` in `data`, "" if none.
+
+    Byte search first; only lines up to TITLE_LINE_MAX bytes that hold the key
+    are parsed, and only a top-level `type` counts (a quoted key inside a JSON
+    string would have its quotes escaped, so it does not match). The first
+    line is skipped when `start_partial` (the read began mid-line); the part
+    after the last newline is not a whole line and is ignored by the caller.
+    """
+    import json
+
+    custom = ai = ""
+    if _CUSTOM_TITLE not in data and _AI_TITLE not in data:
+        return custom, ai
+    lines = data.split(b"\n")
+    if start_partial:
+        lines = lines[1:]
+    for line in lines:
+        if len(line) > TITLE_LINE_MAX:
+            continue
+        is_custom = _CUSTOM_TITLE in line
+        if not is_custom and _AI_TITLE not in line:
+            continue
+        try:
+            obj = json.loads(line.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        kind = obj.get("type")
+        if kind == "custom-title":
+            got = clean_title(obj.get("customTitle"))
+            if got:
+                custom = got
+        elif kind == "ai-title":
+            got = clean_title(obj.get("aiTitle"))
+            if got:
+                ai = got
+    return custom, ai
+
+
+class TitleCache:
+    """Title facts per transcript, kept between scans (ADR-015).
+
+    Per transcript path: (device, inode, size seen, offset after the last whole
+    line or -1 if none is known, custom title, ai title) - two short strings,
+    no other text. A
+    transcript is opened only when its (device, inode, size) changed; then at
+    most the last TITLE_TAIL bytes are read. When the same file only grew,
+    reading starts at the end of the last whole line already seen (or the
+    window start, whichever is later), and the titles found before stay unless
+    newer lines replace them. `titles` maps (root, sessionId) to the served
+    title of the last scan; the graph reads it for the main agent's name.
+    """
+
+    def __init__(self):
+        self.entries = {}       # path -> [dev, ino, size, done, custom, ai]
+        self.titles = {}        # (root, sid) -> title (replaced whole after each scan)
+        self.bytes_read = 0     # tests count it
+        self.opens = 0
+
+    def sniff(self, guard: FsGuard, path: str):
+        """(custom, ai) for one transcript; ("", "") if it cannot be read."""
+        try:
+            st = os.stat(path, follow_symlinks=False)
+        except OSError:
+            self.entries.pop(path, None)
+            return "", ""
+        if (st.st_mode & 0o170000) != 0o100000:
+            self.entries.pop(path, None)
+            return "", ""
+        old = self.entries.get(path)
+        if old is not None and (old[0], old[1], old[2]) == (st.st_dev, st.st_ino, st.st_size):
+            return old[4], old[5]
+        try:
+            fh = guard.open_read(path)
+        except (OSError, FsGuardError):
+            return (old[4], old[5]) if old is not None else ("", "")
+        with fh:
+            fst = os.fstat(fh.fileno())
+            size = fst.st_size
+            same = old is not None and (old[0], old[1]) == (fst.st_dev, fst.st_ino) and old[3] <= size
+            start = max(0, size - TITLE_TAIL)
+            custom = ai = ""
+            if same:
+                custom, ai = old[4], old[5]
+                if old[3] >= start:
+                    start = old[3]
+            continuing = same and start == old[3]
+            data = b""
+            if size > start:
+                fh.seek(start)
+                data = fh.read(size - start)
+                self.opens += 1
+                self.bytes_read += len(data)
+        nl = data.rfind(b"\n")
+        whole = data[:nl + 1] if nl >= 0 else b""
+        partial = start > 0 and not continuing
+        if whole:
+            new_custom, new_ai = sniff_titles(whole, partial)
+            custom = new_custom or custom
+            ai = new_ai or ai
+            done = start + nl + 1
+        elif continuing or start == 0:
+            done = start    # no whole line yet: read again from this line start next time
+        else:
+            done = -1       # began mid-line and found no line end: no known line start
+        self.entries[path] = [fst.st_dev, fst.st_ino, size, done, custom, ai]
+        return custom, ai
+
+    def prune(self, keep_paths):
+        for path in [p for p in self.entries if p not in keep_paths]:
+            del self.entries[path]
+
+
+_TITLES = TitleCache()
+
+
+def cached_title(root: str, session_id: str) -> Optional[str]:
+    """The title the last scan of `root` (an FsGuard root, already resolved)
+    served for a session, or None."""
+    return _TITLES.titles.get((root, session_id))
+
+
+def pick_title(custom: str, name: str, ai: str, project: str) -> str:
+    """Spec 4.3: latest custom-title > session file `name` (nameSource user/auto
+    only) > latest ai-title > project."""
+    return custom or name or ai or project
 
 
 def safe_id(value) -> bool:
@@ -179,11 +333,12 @@ class ScanResult:
     """One scan. `statuses` maps each live session id to its session file's
     `status` (`busy` / `idle` / None), which the live stream passes to the graph."""
 
-    __slots__ = ("sessions", "other_tools", "ps_ok", "statuses")
+    __slots__ = ("sessions", "other_tools", "ps_ok", "statuses", "titles")
 
-    def __init__(self, sessions, other_tools, ps_ok, statuses=None):
+    def __init__(self, sessions, other_tools, ps_ok, statuses=None, titles=None):
         self.sessions, self.other_tools, self.ps_ok = sessions, other_tools, ps_ok
         self.statuses = statuses if statuses is not None else {}
+        self.titles = titles if titles is not None else {}    # sid -> served title (WP-11)
 
 
 def _read_session_files(guard: FsGuard) -> List[dict]:
@@ -245,6 +400,9 @@ def _validate(data, file_pid: int) -> Optional[dict]:
         "updatedAt": updated / 1000.0 if updated else None,
         "entrypoint": map_entrypoint(data.get("entrypoint")),
         "status": status if isinstance(status, str) else None,
+        # Only a user or auto name is a real title; "derived" is a placeholder
+        # "<folder>-<hex>" (WP-11 owner test), and a missing source is not trusted.
+        "name": clean_title(data.get("name")) if data.get("nameSource") in NAME_SOURCES else "",
     }
 
 
@@ -327,9 +485,16 @@ def _pick_transcript(entries, cwd: str):
 
 def scan(claude_dir: str, now: Optional[float] = None, ps=run_ps,
          other_tools: Iterable[str] = DEFAULT_OTHER_TOOLS,
-         loop_min_age: int = LOOP_MIN_AGE, tool_max: int = TOOL_MAX_SECONDS) -> ScanResult:
-    """One discovery pass. Never raises for bad input on disk or a failed `ps`."""
+         loop_min_age: int = LOOP_MIN_AGE, tool_max: int = TOOL_MAX_SECONDS,
+         titles: Optional[TitleCache] = None) -> ScanResult:
+    """One discovery pass. Never raises for bad input on disk or a failed `ps`.
+
+    `titles` keeps title facts between scans (default: the module's cache, one
+    per process; callers that scan under a lock share it safely)."""
     now = time.time() if now is None else now
+    cache = _TITLES if titles is None else titles
+    found = {}       # sid -> title
+    seen_paths = set()
     guard = FsGuard(claude_dir)
     snap = ps()
     table = ProcTable(snap) if snap is not None else None
@@ -353,6 +518,7 @@ def scan(claude_dir: str, now: Optional[float] = None, ps=run_ps,
     claude_pids = set()
     for sid, rec in live_by_sid.items():
         s = _session_from(rec, sid, index.get(sid), projects, now, live=True)
+        found[sid] = _title_of(cache, guard, rec, sid, index.get(sid), projects, s.project, seen_paths)
         if table is not None:
             s.rss_kb = table.tree_rss(rec["pid"])
             s.cpu = table.tree_cpu(rec["pid"])
@@ -372,8 +538,10 @@ def scan(claude_dir: str, now: Optional[float] = None, ps=run_ps,
             folder = max(entries, key=lambda x: x[1])[0]
             rec = {"pid": 0, "sessionId": sid, "cwd": folder_cwd.get(folder, ""),
                    "startedAt": None, "updatedAt": None, "entrypoint": "unknown", "status": None,
-                   "_folder": folder}
-        sessions.append(_session_from(rec, sid, entries, projects, now, live=False))
+                   "name": "", "_folder": folder}
+        s = _session_from(rec, sid, entries, projects, now, live=False)
+        found[sid] = _title_of(cache, guard, rec, sid, entries, projects, s.project, seen_paths)
+        sessions.append(s)
 
     sessions.sort(key=lambda s: (not s.live, -(s.idle_since or 0), s.id))
 
@@ -389,7 +557,22 @@ def scan(claude_dir: str, now: Optional[float] = None, ps=run_ps,
             tools.append(OtherTool(p.name[:MAX_NAME], p.pid, table.tree_rss(p.pid),
                                    table.tree_cpu(p.pid), p.age))
     statuses = {sid: rec["status"] for sid, rec in live_by_sid.items()}
-    return ScanResult(sessions, tools, table is not None, statuses)
+    cache.prune(seen_paths)
+    root = guard.root
+    cache.titles = {(root, sid): title for sid, title in found.items()}   # swapped whole
+    return ScanResult(sessions, tools, table is not None, statuses, found)
+
+
+def _title_of(cache: TitleCache, guard: FsGuard, rec: dict, sid: str, entries, projects: str,
+              project: str, seen_paths: set) -> str:
+    """Served title of one session (spec 4.3, ADR-015)."""
+    custom = ai = ""
+    picked = _pick_transcript(entries, rec["cwd"])
+    if picked is not None:
+        path = os.path.join(projects, picked[0], sid + ".jsonl")
+        seen_paths.add(path)
+        custom, ai = cache.sniff(guard, path)
+    return pick_title(custom, rec.get("name", ""), ai, project)
 
 
 def _session_from(rec: dict, sid: str, entries, projects: str, now: float, live: bool) -> Session:
@@ -418,11 +601,13 @@ def _session_from(rec: dict, sid: str, entries, projects: str, now: float, live:
 
 # --- served JSON (allow-list, spec 4.3 / 4.6) ----------------------------------
 
-def session_api(s: Session) -> dict:
-    """Only the spec 4.3 card fields. `cwd` and CPU are not served."""
+def session_api(s: Session, title: Optional[str] = None) -> dict:
+    """Only the spec 4.3 card fields. `cwd` and CPU are not served. `title`
+    falls back to the project name."""
     return {
         "id": s.id,
         "pid": (s.pid or None) if s.live else None,   # an ended session's pid may be reused
+        "title": title or s.project,
         "project": s.project,
         "entrypoint": s.entrypoint,
         "state": s.state,
@@ -437,7 +622,7 @@ def session_api(s: Session) -> dict:
 
 def api_payload(result: ScanResult) -> dict:
     return {
-        "sessions": [session_api(s) for s in result.sessions],
+        "sessions": [session_api(s, result.titles.get(s.id)) for s in result.sessions],
         "otherTools": [t.to_dict() for t in result.other_tools],
         "ramKnown": result.ps_ok,
     }

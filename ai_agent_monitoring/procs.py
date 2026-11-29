@@ -95,6 +95,22 @@ def run_ps(argv=PS_ARGV, timeout: float = PS_TIMEOUT) -> Optional[Dict[int, Proc
     return procs or None
 
 
+def own_rss_kb(pid=None, timeout: float = 2.0) -> Optional[int]:
+    """RSS of one process in KB via `ps -o rss= -p <pid>` (one pid, not a scan); None on failure."""
+    import subprocess
+
+    pid = os.getpid() if pid is None else pid
+    try:
+        res = subprocess.run([PS_BIN, "-o", "rss=", "-p", str(int(pid))], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    text = res.stdout.decode("ascii", "replace").strip()
+    if res.returncode != 0 or not text.isdigit():
+        return None
+    return int(text)
+
+
 class ProcTable:
     """A snapshot with a parent -> children index."""
 

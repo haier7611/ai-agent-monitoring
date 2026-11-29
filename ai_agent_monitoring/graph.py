@@ -659,7 +659,7 @@ class SessionGraph:
         main_status = self.main_status(now, live, busy, main_activity)
         mt = self.main.tokens
         main_model = self.main.model or "unknown"
-        agents = [Agent(id=MAIN_ID, parent_id=None, kind="main", name="Main session", type="main",
+        agents = [Agent(id=MAIN_ID, parent_id=None, kind="main", name=self.main_name(), type="main",
                         model=main_model, family=model_family(main_model), status=main_status,
                         started_at=self.main.started_at, last_activity=main_activity,
                         ended_at=None if live else main_activity,
@@ -728,6 +728,13 @@ class SessionGraph:
                 edges.append(Edge("%s:%d" % (run_id, i), "%s:%d" % (run_id, i + 1), "handover").to_dict())
         return {"session": self.session_id, "live": bool(live), "agents": agents,
                 "workflows": workflows, "edges": edges}
+
+    def main_name(self) -> str:
+        """The session title the last discovery scan served (spec 4.3, WP-11),
+        else "Main session" (no scan of this folder yet in this process)."""
+        from ai_agent_monitoring.sessions import cached_title
+
+        return cached_title(self.guard.root, self.session_id) or "Main session"
 
     @staticmethod
     def main_status(now: float, live: bool, busy: Optional[bool], activity: Optional[float]) -> str:

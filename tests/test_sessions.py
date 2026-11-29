@@ -171,14 +171,17 @@ class RuleTests(unittest.TestCase):
         payload = s.api_payload(self.scan())
         self.assertEqual(list(payload), ["sessions", "otherTools", "ramKnown"])
         for item in payload["sessions"]:
-            self.assertEqual(list(item), ["id", "pid", "project", "entrypoint", "state", "live", "startedAt",
-                                          "idleSince", "rssKB", "agentCount", "backgroundTasks"])
+            self.assertEqual(list(item), ["id", "pid", "title", "project", "entrypoint", "state", "live",
+                                          "startedAt", "idleSince", "rssKB", "agentCount", "backgroundTasks"])
             for t in item["backgroundTasks"]:
                 self.assertEqual(list(t), ["name", "pid", "ageSeconds"])
         self.assertEqual(list(payload["otherTools"][0]), ["name", "pid", "rssKB", "cpu", "ageSeconds"])
         text = json.dumps(payload)
         self.assertNotIn("/Users/dev", text)       # cwd is not served
-        self.assertNotIn("Synthetic", text)        # nothing from transcripts
+        # nothing from transcripts but the title (WP-11)
+        self.assertEqual(text.count("Synthetic"), 2)
+        self.assertIn('"title": "Synthetic renamed session"', text)
+        self.assertIn('"title": "Synthetic title"', text)      # ended: derived name skipped
 
 
 class EndedWindowTests(unittest.TestCase):
@@ -366,7 +369,25 @@ class StatOnlyScaleTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.fx.remove()
 
-    def test_only_session_json_opened(self):
+    def test_only_session_json_and_title_tails_opened(self):
+        """First scan: session files plus a bounded tail of each transcript (ADR-015).
+        Second scan with nothing changed: session files only."""
+        cache = s.TitleCache()
+        first = self._opened(cache)
+        sessions_dir = os.path.realpath(os.path.join(self.fx.root, "sessions"))
+        projects = os.path.realpath(os.path.join(self.fx.root, "projects"))
+        bad = [x for x in first
+               if not (os.path.dirname(x) == sessions_dir and os.path.basename(x)[:-5].isdigit()
+                       and x.endswith(".json"))
+               and not (os.path.dirname(os.path.dirname(x)) == projects and x.endswith(".jsonl"))]
+        self.assertEqual(bad, [])
+        self.assertEqual(len(first), 33 + 33)
+        self.assertLessEqual(cache.bytes_read, 33 * s.TITLE_TAIL)   # 30 transcripts are 256 MB each
+        again = self._opened(cache)
+        self.assertEqual(len(again), 33)
+        self.assertTrue(all(x.endswith(".json") for x in again))
+
+    def _opened(self, cache):
         opened = []
         real_os_open = os.open
         import builtins
@@ -385,15 +406,10 @@ class StatOnlyScaleTests(unittest.TestCase):
         with mock.patch("os.open", side_effect=spy_os_open), \
                 mock.patch("builtins.open", side_effect=spy_open), \
                 mock.patch("io.open", side_effect=spy_open):
-            res = s.scan(self.fx.root, now=self.now, ps=ps_stub(standard_rows()))
+            res = s.scan(self.fx.root, now=self.now, ps=ps_stub(standard_rows()), titles=cache)
         self.assertEqual(len(res.sessions), 33)
-        sessions_dir = os.path.realpath(os.path.join(self.fx.root, "sessions"))
-        bad = [x for x in opened
-               if os.path.dirname(x) != sessions_dir or not os.path.basename(x)[:-5].isdigit()
-               or not x.endswith(".json")]
-        self.assertEqual(bad, [])
-        self.assertEqual(len(opened), 33)
         del io
+        return opened
 
     def test_extra_sessions_listed_with_counts(self):
         res = s.scan(self.fx.root, now=self.now, ps=ps_stub([]))

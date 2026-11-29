@@ -6,6 +6,7 @@ import {
   createStore, createSource, flattenTree, virtualWindow, attentionList, dimPredicate,
   searchMatches, visibleSessions, idleSummary, isIdleHolding, liveCount, agentDuration,
   formatDuration, formatMB, formatTokens, truncate, familyLabel, normaliseDetail, blankDetail,
+  readLaunchParams, chooseSession, sessionLabel, createViewer,
   FAMILY_LABEL, ENTRYPOINT_LABEL, STATUS_GLYPH,
 } from './store.js';
 
@@ -23,18 +24,15 @@ const safe = {
 const local = () => window.localStorage;
 const sess = () => window.sessionStorage;
 
-// ---------------------------------------------------------------- token
-function takeToken() {
-  const url = new URL(window.location.href);
-  let token = url.searchParams.get('t');
-  if (token) {
-    safe.set(sess, TOKEN_KEY, token);
-    url.searchParams.delete('t');
-    history.replaceState(null, '', url.pathname + (url.search || '') + url.hash);
-  } else {
-    token = safe.get(sess, TOKEN_KEY);
-  }
-  return token || '';
+// ---------------------------------------------------------------- token and launch link
+// `?t=` and `?session=` are read once, then removed from the address bar.
+function takeLaunch() {
+  const p = readLaunchParams(window.location.href);
+  if (p.had) history.replaceState(null, '', p.clean);
+  let token = p.token;
+  if (token) safe.set(sess, TOKEN_KEY, token);
+  else token = safe.get(sess, TOKEN_KEY);
+  return { token: token || '', session: p.session };
 }
 
 // ---------------------------------------------------------------- map stub
@@ -66,16 +64,10 @@ function savePrefs(state) {
   safe.set(local, PREF_KEY, JSON.stringify({ presentation: state.presentation, reducedMotion: state.reducedMotion }));
 }
 
-function setOrbitButton(on) {
-  const b = $('orbit-btn');
-  if (!b) return;
-  b.setAttribute('aria-pressed', String(!!on));
-  b.textContent = 'Orbit ' + (on ? 'on' : 'off');
-}
-
 // ---------------------------------------------------------------- boot
 function boot() {
-  const token = takeToken();
+  const launch = takeLaunch();
+  const token = launch.token;
   if (!token) {
     $('no-token').hidden = false;
     return;
@@ -95,8 +87,15 @@ function boot() {
     map = Impl.create($('map'), {
       onSelect(id) { store.dispatch({ type: 'select', id: id || null }); },
       onHover() {},
-      // optional: a map that stops orbiting by itself (60 s idle) reports it here
-      onOrbitChange(on) { setOrbitButton(on); },
+      // keep fitted dots and labels clear of the legend (top) and the map buttons (bottom)
+      insets() {
+        const box = $('map').getBoundingClientRect();
+        const tools = document.querySelector('.map-tools'), legend = document.querySelector('.legend');
+        const out = { top: 0, right: 0, bottom: 0, left: 0 };
+        if (tools && tools.offsetParent) out.bottom = Math.max(0, box.bottom - tools.getBoundingClientRect().top);
+        if (legend && legend.offsetParent) out.top = Math.max(0, legend.getBoundingClientRect().bottom - box.top);
+        return out;
+      },
     });
   } catch (e) {
     map = StubMap.create();
@@ -155,7 +154,11 @@ function boot() {
     main.type = 'button';
     main.setAttribute('aria-pressed', String(x.id === s.selectedSession));
     const r1 = el('span', 'card-row');
-    r1.append(el('span', 'card-name', x.project || 'unknown'), el('span', 'card-tool', ENTRYPOINT_LABEL[x.entrypoint] || 'Unknown'));
+    // title as the main line, project below; presentation mode shows the project only (WP-11)
+    const label = sessionLabel(x, s.presentation) || 'unknown';
+    r1.append(el('span', 'card-name', label), el('span', 'card-tool', ENTRYPOINT_LABEL[x.entrypoint] || 'Unknown'));
+    const rows = [r1];
+    if (x.project && label !== x.project) rows.push(el('span', 'card-project', x.project));
     const r2 = el('span', 'card-row');
     const st = el('span', 'card-state', sessionStateText(x, now));
     if (x.state === 'working') st.classList.add('is-working');
@@ -163,7 +166,7 @@ function boot() {
     r2.append(st, el('span', 'card-ram', typeof x.rssKB === 'number' ? formatMB(x.rssKB) : (x.live ? 'RAM unknown' : '-')));
     const bits = [x.agentCount + ' agent' + (x.agentCount === 1 ? '' : 's')];
     if (x.live && x.pid) bits.push('pid ' + x.pid);
-    main.append(r1, r2, el('span', 'card-extra', bits.join(' - ')));
+    main.append(...rows, r2, el('span', 'card-extra', bits.join(' - ')));
     main.addEventListener('click', () => {
       store.dispatch({ type: 'selectSession', id: x.id });
     });
@@ -235,7 +238,7 @@ function boot() {
     document.querySelectorAll('[data-filter]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.filter === s.filter)));
     const session = s.sessions.find((x) => x.id === s.selectedSession);
     const g = s.graph;
-    $('session-title').textContent = session ? (session.project || 'unknown') : (s.selectedSession ? 'Session' : 'Pick a session');
+    $('session-title').textContent = session ? (sessionLabel(session, s.presentation) || 'unknown') : (s.selectedSession ? 'Session' : 'Pick a session');
     let line = '';
     if (g) {
       const agents = g.agents.filter((a) => a.kind !== 'main');
@@ -309,7 +312,8 @@ function boot() {
       g = STATUS_GLYPH[a.status] || '?';
       if (a.status === 'failed' || a.status === 'quiet') gcls += ' is-hot';
       else if (a.status === 'working') gcls += ' is-working';
-      lab = a.kind === 'main' ? 'main session' + (a.status === 'idle' ? ' (idle)' : '') : truncate(a.name || a.id, 60);
+      // the main agent's name is the session title, or the project in presentation mode (viewGraph)
+      lab = a.kind === 'main' ? truncate(a.name || 'main session', 60) + (a.status === 'idle' ? ' (idle)' : '') : truncate(a.name || a.id, 60);
       if (a.status === 'abandoned') lab += ' (abandoned)';
       t = familyLabel(a); tcls += ' ' + famClass('tag-', a);
       r = a.status === 'waiting' ? '-' : formatDuration(agentDuration(a, nowSec()));
@@ -461,14 +465,14 @@ function boot() {
       .then((d) => {
         if (!d || ui.detailFor !== id) return;
         ui.detail = d;
-        renderDetail(store.state);
+        renderDetail(ui.view);
       });
   }
 
   function peerName(id) {
     const a = agentIndex.get(id);
     if (!a) return id === 'main' ? 'main session' : id;
-    return a.kind === 'main' ? 'main session' : truncate(a.name || a.id, 40);
+    return truncate(a.name || (a.kind === 'main' ? 'main session' : a.id), 40);
   }
 
   function setText(node, text, hidden) {
@@ -506,7 +510,7 @@ function boot() {
     textBlocks.forEach((b) => { b.hidden = false; });
     const a = agent;
     const now = nowSec();
-    $('d-name').textContent = a.kind === 'main' ? 'main session' : (a.name || a.id);
+    $('d-name').textContent = a.name || (a.kind === 'main' ? 'main session' : a.id);
     $('d-dot').className = 'dot ' + famClass('fam-', a);
     const parent = a.parentId ? agentIndex.get(a.parentId) : null;
     const w = a.workflowId ? (g.workflows || []).find((x) => x.id === a.workflowId) : null;
@@ -520,7 +524,7 @@ function boot() {
       stat('Last activity', typeof a.lastActivity === 'number' ? formatDuration(now - a.lastActivity) + ' ago' : '-'),
       stat('Tokens in', formatTokens(tk.in)), stat('Tokens out', formatTokens(tk.out)),
       stat('Cache read', formatTokens(tk.cacheRead)), stat('Cache write', formatTokens(tk.cacheWrite)),
-      stat('Parent', parent ? (parent.kind === 'main' ? 'main session' : parent.name || parent.id) : '-'),
+      stat('Parent', parent ? (parent.name || (parent.kind === 'main' ? 'main session' : parent.id)) : '-'),
       stat('Workflow', w ? (w.name || w.id) + (a.phase ? ' / ' + a.phase : '') : (a.kind === 'main' ? '-' : 'direct')),
     );
     grid.replaceChildren(...stats);
@@ -551,7 +555,14 @@ function boot() {
   // ---------------------------------------------------------------- store -> view
   const emptyGraph = { session: null, live: false, agents: [], edges: [], workflows: [] };
 
-  store.subscribe((s, prev, action) => {
+  // Everything below reads the view state: its graph has the main agent named
+  // by sessionLabel(), so presentation mode never shows a title (WP-11).
+  const view = createViewer();
+  ui.view = view(store.state);
+  store.subscribe((raw, rawPrev, action) => {
+    const prev = ui.view;
+    const s = view(raw);
+    ui.view = s;
     if (s.presentation !== prev.presentation || s.reducedMotion !== prev.reducedMotion) savePrefs(s);
     if (s.presentation !== prev.presentation) map.setPresentation(s.presentation);
     if (s.reducedMotion !== prev.reducedMotion) map.setReducedMotion(s.reducedMotion);
@@ -568,7 +579,8 @@ function boot() {
 
     renderHeader(s);
     if (s.sessions !== prev.sessions || s.otherTools !== prev.otherTools || s.sort !== prev.sort
-      || s.sessionFilter !== prev.sessionFilter || s.selectedSession !== prev.selectedSession) renderSessions(s);
+      || s.sessionFilter !== prev.sessionFilter || s.selectedSession !== prev.selectedSession
+      || s.presentation !== prev.presentation) renderSessions(s);
     renderCentre(s);
     if (s.graph !== prev.graph || s.expanded !== prev.expanded || dimChanged || s.selection !== prev.selection) rebuildTree(s);
     if (s.selection !== prev.selection || s.presentation !== prev.presentation || s.graph !== prev.graph) {
@@ -583,14 +595,12 @@ function boot() {
     if (action.type === 'sessions' && !ui.autoPicked) autoPick(s);
   });
 
-  // Restore the last session of this tab, else open the most recent live one.
+  // Open the session the launch link asked for, else this tab's last one, else the most recent live one.
   function autoPick(s) {
     ui.autoPicked = true;
     if (s.selectedSession) return;
-    const last = safe.get(sess, SESSION_KEY);
-    let pick = last && s.sessions.find((x) => x.id === last);
-    if (!pick) pick = visibleSessions({ ...s, sessionFilter: 'all', sort: 'recent' }, nowSec()).find((x) => x.live);
-    if (pick) store.dispatch({ type: 'selectSession', id: pick.id });
+    const pick = chooseSession(s, { wanted: launch.session, last: safe.get(sess, SESSION_KEY) || '' }, nowSec());
+    if (pick) store.dispatch({ type: 'selectSession', id: pick });
   }
 
   // ---------------------------------------------------------------- controls
@@ -604,17 +614,14 @@ function boot() {
     if (first) store.dispatch({ type: 'select', id: first.id });
   });
   $('fit-btn').addEventListener('click', () => map.fit());
-  // extras WP-06 offers beyond the contract; buttons hide if the map lacks them
+  // extras the map offers beyond the contract; buttons hide if the map lacks them
   const extra = (name, btn, fn) => {
     if (typeof map[name] !== 'function') { $(btn).hidden = true; return; }
     $(btn).addEventListener('click', fn);
   };
-  const setOrbit = setOrbitButton;
   extra('zoomIn', 'zoom-in', () => map.zoomIn());
   extra('zoomOut', 'zoom-out', () => map.zoomOut());
-  extra('toggleOrbit', 'orbit-btn', () => setOrbit(map.toggleOrbit()));
   store.subscribe((s, prev) => {
-    if (s.reducedMotion && !prev.reducedMotion) setOrbit(false);
     if (s.expanded !== prev.expanded && typeof map.expand === 'function') {
       for (const id of Object.keys(s.expanded)) if (s.expanded[id] && !prev.expanded[id]) map.expand(id);
     }
@@ -623,7 +630,7 @@ function boot() {
   const search = $('search');
   search.addEventListener('input', () => store.dispatch({ type: 'search', value: search.value }));
   const goFirst = () => {
-    const first = searchMatches(store.state.graph, store.state.search, 1)[0];
+    const first = searchMatches(ui.view.graph, store.state.search, 1)[0];
     if (first) store.dispatch({ type: 'select', id: first.id });
   };
   $('search-go').addEventListener('click', goFirst);

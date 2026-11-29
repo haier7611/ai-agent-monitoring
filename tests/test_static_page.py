@@ -66,7 +66,27 @@ class StaticPageTest(unittest.TestCase):
             self.assertNotIn(":", url, url)
 
     def test_expected_assets_referenced(self):
-        self.assertEqual(sorted(self.page.urls), ["/app.css", "/app.js", "/map.js"])
+        self.assertEqual(sorted(self.page.urls), ["/app.css", "/app.js", "/favicon.svg", "/map.js"])
+
+    def test_favicon_and_header_mark_match_logo_master(self):
+        # WP-12: same circles and handover lines as assets/logo.svg (shape unchanged).
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "assets", "logo.svg"), encoding="utf-8") as fh:
+            master = fh.read()
+
+        def parts(text):
+            return (re.findall(r"<circle [^>]*>", text), re.findall(r"<path [^>]*>", text))
+
+        want = parts(master)
+        self.assertEqual(len(want[0]), 7)
+        self.assertEqual(parts(read("favicon.svg")), want)
+        page = read("index.html")
+        mark = page[page.index('<svg class="brand-mark"'):page.index("</svg>")]
+        circles, paths = parts(mark)
+        norm = lambda tags: [t.replace("/>", ">").replace(" >", ">") for t in tags]
+        self.assertEqual(norm(circles), norm(want[0]))
+        self.assertEqual(norm(paths), norm(want[1]))
+        self.assertIn('aria-hidden="true"', mark)
 
     def test_map_is_classic_script_before_app_module(self):
         srcs = [(s.get("src"), s.get("type")) for s in self.page.scripts]
