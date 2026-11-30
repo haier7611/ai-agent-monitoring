@@ -4,7 +4,7 @@ All notable changes to this project. Format: [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-11-29
 
 First public version. Work packages: WP-01 Skeleton, WP-02 Session discovery, WP-03 Agent graph, WP-04 Live stream and agent detail, WP-05 Page shell, WP-06 Star map (replaced by WP-08), WP-07 Release and one-line install, WP-08 Flat 2D map, WP-09 Service mode, WP-10 Menu bar app, WP-11 Session titles, WP-12 Logo.
 
