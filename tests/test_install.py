@@ -120,12 +120,16 @@ class InstallTests(unittest.TestCase):
     def run_script(self, script, env, args=(), stdin=""):
         return subprocess.run(["/bin/bash", script] + list(args), env=env, input=stdin,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, timeout=120)
+                              universal_newlines=True, timeout=120,
+                              start_new_session=True)
 
     def run_piped(self, text, env):
-        """`... | bash`: the script arrives on stdin, as with curl."""
+        """`... | bash`: the script arrives on stdin, as with curl.
+        start_new_session detaches from any controlling terminal, so /dev/tty
+        prompts get no answer even when the suite is run from a real terminal."""
         return subprocess.run(["/bin/bash"], env=env, input=text, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
+                              stderr=subprocess.PIPE, universal_newlines=True, timeout=120,
+                              start_new_session=True)
 
     def stub_dir(self, **scripts):
         """A folder of stub commands, put first on PATH."""
