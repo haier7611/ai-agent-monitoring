@@ -142,10 +142,14 @@ class InstallTests(unittest.TestCase):
         """Run a process whose executable lives in the installed dummy bundle
         (a copy of /bin/sleep), so the scripts see "a running copy"."""
         exe = os.path.join(self.installed(), "Contents", "MacOS", "AIAgentMonitoring")
-        shutil.copyfile("/bin/sleep", exe)
-        os.chmod(exe, 0o755)
-        # a copied platform binary is killed at launch unless it is re-signed (ad hoc)
-        subprocess.run(["codesign", "--force", "--sign", "-", exe], check=True,
+        # A tiny sleeper compiled here, not a copy of /bin/sleep: Apple's binaries are
+        # arm64e, and some Macs (the GitHub runners) kill an ad-hoc re-signed arm64e
+        # copy at launch. cc output is plain arm64/x86_64 and signed ad hoc by the linker.
+        src = os.path.join(self.case, "sleeper.c")
+        with open(src, "w") as f:
+            f.write("#include <stdlib.h>\n#include <unistd.h>\n"
+                    "int main(int c, char **v) { sleep(c > 1 ? atoi(v[1]) : 60); return 0; }\n")
+        subprocess.run(["cc", "-O0", "-o", exe, src], check=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         # Started through a shell that exits at once, so the dummy is re-parented to
         # launchd, which reaps it the moment it exits (as with the real app). A
